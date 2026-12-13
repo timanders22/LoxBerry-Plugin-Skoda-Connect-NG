@@ -3,8 +3,8 @@
 #
 # python3-venv liefert das Modul venv. Ohne dieses Paket scheitert in
 # postinstall.sh der Aufruf "python3 -m venv": es entsteht keine virtuelle
-# Umgebung, myskoda wird nicht installiert, und der Abrufdienst kann nicht
-# starten. Das Plugin waere dann installiert, aber ohne einen einzigen Wert.
+# Umgebung, und der Abrufdienst kann nicht starten. Das Plugin waere dann
+# installiert, aber ohne einen einzigen Wert.
 #
 # Ein systemweites "pip3 install" ist kein Ersatz: Debian 12/13 kennzeichnen
 # die System-Python-Umgebung als extern verwaltet (PEP 668) und weisen es mit

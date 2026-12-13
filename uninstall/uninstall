@@ -35,7 +35,7 @@
 #      Update und sogar eine Neuinstallation ueberstehen (preupgrade.sh
 #      legt sie an, postinstall.sh spielt sie zurueck). Beim
 #      Deinstallieren ist genau das falsch: in zugang.json stehen
-#      Benutzername und Passwort des MySkoda-Kontos. Wer das Plugin
+#      den API-Schluessel (frueher Benutzername und Passwort). Wer das Plugin
 #      entfernt, erwartet nicht, dass seine Zugangsdaten auf der Karte
 #      bleiben.
 #
@@ -315,7 +315,7 @@ for f in skoda.json zugang.json skoda.json.alt zugang.json.alt; do
         # Ueberschreiben, dann entfernen: ein blosses rm traegt die Datei
         # nur aus dem Verzeichnis aus, der Inhalt bleibt auf der Karte
         # stehen, bis der Platz neu vergeben wird. In der Zweitschrift von
-        # zugang.json stehen Benutzername und Passwort des MySkoda-Kontos.
+        # zugang.json stehen der API-Schluessel und gegebenenfalls Benutzername und Passwort.
         # Auf einem Journaling-Dateisystem und auf Flash ist auch das kein
         # sicheres Loeschen - es ist der Unterschied zwischen "steht noch
         # da" und "muss man suchen". postinstall.sh haelt es beim Abraeumen
@@ -339,11 +339,11 @@ for f in skoda.json zugang.json skoda.json.alt zugang.json.alt; do
     { [ -e "$PCONFIG/$PDIR.backup.$f" ] || [ -L "$PCONFIG/$PDIR.backup.$f" ]; } && UEBRIG=$((UEBRIG+1))
 done
 if [ "$UEBRIG" -eq 0 ]; then
-    echo "<INFO> Die Zugangsdaten des MySkoda-Kontos sind damit vom LoxBerry entfernt."
+    echo "<INFO> Der API-Schluessel und fruehere Zugangsdaten sind damit vom LoxBerry entfernt."
 else
     echo "<WARNING> $UEBRIG Zweitschrift(en) liegen noch:"
     echo "<WARNING> $PCONFIG/$PDIR.backup.* - bitte von Hand entfernen."
-    echo "<WARNING> In .backup.zugang.json stehen Benutzername und Passwort."
+    echo "<WARNING> In .backup.zugang.json steht der API-Schluessel."
     RC=1
 fi
 

@@ -1,31 +1,29 @@
 #!REPLACELBPBINDIR/venv/bin/python3
 """Skoda Connect - Abrufdienst fuer LoxBerry.
 
-Holt die Werte der Skoda-Cloud ueber die freie Bibliothek "myskoda", legt sie
-als JSON-Zwischenspeicher ab, gibt sie auf Wunsch ueber das LoxBerry-MQTT-
+Holt die Werte ueber die offizielle MySkoda Public API
+(https://public.api.connect.skoda-auto.cz, Kopf X-API-Key), legt sie als
+JSON-Zwischenspeicher ab, gibt sie auf Wunsch ueber das LoxBerry-MQTT-
 Gateway weiter und arbeitet Schreibbefehle aus einer Warteschlange ab, die der
-Loxone-Endpunkt fuellt.
-
-Warum myskoda und nicht skodaconnect: Die alte Bibliothek "skodaconnect" ist
-vom selben Projekt ausdruecklich als DEPRECATED gekennzeichnet worden, ebenso
-die darauf aufbauende HomeAssistant-Einbindung. Skoda hat die Schnittstelle
-umgestellt; der Nachfolger heisst "myskoda" und spricht die heutige API.
-
-Drei Aufgaben, drei Dateien - dieses Skript ist der Dienst. Die Oberflaeche
-(webfrontend/htmlauth/index.php) und der Miniserver-Endpunkt
-(webfrontend/html/index.php) rufen es nie direkt auf, sondern lesen den
-Zwischenspeicher beziehungsweise legen Befehle ab.
+Loxone-Endpunkt fuellt. Die Anmeldung mit Benutzername und Passwort (Bibliothek
+myskoda) hat Skoda im November 2026 abgeschaltet; seit 0.9.57 gibt es sie hier
+nicht mehr.
 
 Aufrufe:
-    skoda.py                 Dienst (Dauerbetrieb)
-    skoda.py --einmal        ein einzelner Abruf, dann Ende
-    skoda.py --selbsttest    Pruefungen ohne Netz, Ausgabe als Klartext
-    skoda.py --wachzeichen   ein MQTT-Thema: laeuft der Dienst? (Minutencron)
+    skoda.py                    Dienst (Dauerbetrieb)
+    skoda.py --einmal           ein einzelner Abruf, dann Ende
+    skoda.py --selbsttest       Pruefungen ohne Netz, Ausgabe als Klartext
+    skoda.py --wachzeichen      ein MQTT-Thema: laeuft der Dienst? (Minutencron)
+    skoda.py --schluessel-test  eine echte Abfrage je VIN (Reiter Test)
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime
+import email.utils
+import functools
+import hashlib
 import json
 import uhrabgleich  # gemeinsames Uhrmodul (Frage 95), Abschrift bin/uhrabgleich.py
 import logging
@@ -37,6 +35,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -194,44 +194,37 @@ DATEI_ZUSTAND = PDATA / "zustand.json"
 # Legt der Dauerlaeufer an, sobald die Bibliotheken geladen sind. bin/dienst.sh
 # wartet beim Start darauf - siehe dort, starten().
 DATEI_BEREIT = PDATA / "dienst.bereit"
-DATEI_MARKE = PDATA / "sitzung.json"          # zwischengespeicherter Refresh-Token
 ORDNER_BEFEHLE = PDATA / "befehle"
 ORDNER_ANTWORTEN = PDATA / "antworten"
 DATEI_LOG = PLOG / "skoda.log"
 
 # ---------------------------------------------------------------------------
-# Zeitgrenzen
-#
-# aiohttp haengt NICHT unbegrenzt - nachgemessen mit aiohttp 3.14 gegen ein
-# Gegenstueck, das die Verbindung annimmt und danach schweigt:
-#   Vorgabe der Bibliothek: ClientTimeout(total=300, sock_connect=30)
-# Die verbreitete Sorge "friert auf unbestimmte Zeit ein" trifft also nicht zu.
-# Fuenf Minuten sind hier trotzdem unbrauchbar: ein Fahrzeug wird ueber NEUN
-# Endpunkte abgefragt, macht im schlechtesten Fall 45 Minuten fuer einen
-# Durchgang - bei einem Takt von fuenf Minuten. Der Dienst waere dann nicht
-# abgestuerzt, sondern einfach weg, und die Warteschlange (die im selben
-# Ablauf haengt) nimmt in dieser Zeit keinen Befehl mehr an.
-#
-# Deshalb zwei Netze:
-#   1. asyncio.wait_for je Aufruf - greift auch bei Haengern, die nichts mit
-#      dem Netz zu tun haben, etwa einer Sperre in der Bibliothek.
-#   2. ClientTimeout auf der Sitzung als Auffanglinie darunter.
-# Nachgemessen: 120 abgebrochene Abrufe hinterlassen 0 belegte Verbindungen -
-# wait_for raeumt die Verbindung ordentlich ab, der Vorrat laeuft nicht leer.
-GRENZE_ABRUF = 30      # ein Lese-Endpunkt
-GRENZE_BEFEHL = 60     # ein Schreibbefehl - ein schlafendes Fahrzeug braucht laenger
-GRENZE_ANMELDUNG = 60  # der Anmeldeweg umfasst mehrere Abrufe hintereinander
-GRENZE_SITZUNG = 90    # Auffanglinie je einzelnem HTTP-Abruf
-# Hoechstzahl der Befehle, die EIN Lauf der Warteschlange abarbeitet.
+# Zeitgrenzen und Schnittstelle
+# ---------------------------------------------------------------------------
+GRENZE_ABRUF = 30
+GRENZE_BEFEHL = 60
 GRENZE_BEFEHLE_JE_LAUF = 12
-# Wie lange ein eingereihter Befehl gueltig bleibt, wenn die Oberflaeche
-# nichts anderes sagt. Der Endpunkt setzt 'gueltig_bis' selbst; dieser Wert
-# faengt nur Dateien aus einer aelteren Fassung ab.
 VERFALL_BEFEHL = 300
+
+API_BASIS = "https://public.api.connect.skoda-auto.cz"
+API_PROBLEM = "https://public.api.connect.skoda-auto.cz/problems/"
+KONTINGENT_GRENZE = 20
+KONTINGENT_RESERVE = 4
+SCHLUESSEL_WARNTAGE = 14
+DATEI_KONTINGENT = PDATA / "kontingent.json"
+DATEI_SITZUNG_ALT = PDATA / "sitzung.json"
+
+
+def api_basis() -> str:
+    b = os.environ.get("SK_API_BASIS", "")
+    if re.fullmatch(r"http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?", b):
+        return b
+    return API_BASIS
 
 # Muessen zu sk_vorgaben() in webfrontend/html/sk_lib.php passen.
 VORGABEN = {
     "intervall": 300,
+    "vins": "",
     "takt_stamm": 12,
     "takt_wartung": 24,
     "mqtt_ein": 0,
@@ -334,45 +327,20 @@ SCHALTER = ("mqtt_ein", "mqtt_retain", "steuerung_ein", "sitzung_merken",
             "haus_fahrzeug_ein", "signal_kabel", "vorklima_nur_kabel", "ansage_kabel_vergessen")
 
 # Zustaende, die Loxone als Zahl braucht. Ein unbekannter Zustand wird zu None
-# (am Endpunkt ein Strich), NICHT zu 0 - eine 0 waere eine stille
-# Falschaussage: "Tueren zu", obwohl niemand es weiss.
+# (am Endpunkt ein Strich), NICHT zu 0.
 OFFEN_ZU = {"CLOSED": 0, "OPEN": 1}
 AN_AUS = {"OFF": 0, "ON": 1}
-# DoorLockedState der Bibliothek: LOCKED = "YES", UNLOCKED = "NO".
-VERRIEGELT = {"YES": 1, "NO": 0, "LOCKED": 1, "UNLOCKED": 0,
-              "OPENED": 0, "TRUNK_OPENED": 0}
-# AirConditioningState -> 1, wenn irgendetwas laeuft.
+VERRIEGELT = {"YES": 1, "NO": 0}
 KLIMA_AN = {"COOLING": 1, "HEATING": 1, "HEATING_AUXILIARY": 1,
-            "VENTILATION": 1, "ON": 1, "OFF": 0}
-# ChargingState -> laedt gerade?
-LADEN_AN = {"CHARGING": 1, "CONSERVING": 0, "READY_FOR_CHARGING": 0,
-            "CONNECT_CABLE": 0, "CHARGING_INTERRUPTED": 0, "ERROR": 0}
-# Steckt das Kabel? (ConnectionState aus der Klimaantwort)
+            "VENTILATION": 1, "OFF": 0, "COMPLETED": 0}
+LADEN_AN = {"CHARGING": 1, "CONSERVING": 0, "READY_FOR_CHARGING": 0, "DISCHARGING": 0,
+            "CONNECT_CABLE": 0, "CHARGING_INTERRUPTED": 0, "CHARGING_ERROR": 0}
 KABEL = {"CONNECTED": 1, "DISCONNECTED": 0}
+BEWEGUNG = {"IN_MOTION": 1, "PARKED": 0}
 
 _LAUF = True
 _LOG = logging.getLogger("skoda")
 _LETZTE_MELDUNG: dict[str, float] = {}
-# Setzt jede Stelle, die einen Anmeldefehler SIEHT. Ausgewertet wird er in der
-# Hauptschleife. Warum ein Merker und nicht das aeussere except: jeder
-# Endpunktfehler wird schon in endpunkt() abgefangen und nur in 'ausfaelle'
-# vermerkt - ein abgelaufener Token aeussert sich aber genau dort, an jedem
-# einzelnen Endpunkt. Bis 0.9.12 erreichte er das aeussere except nie. Uebrig
-# blieb list_vehicle_vins(), und das laeuft bei gefuellter Liste nur alle
-# takt_stamm Zyklen: bei Vorgabe einmal pro Stunde. So lange scheiterte jeder
-# Abruf, ohne dass sich der Dienst neu anmeldete.
-_NEU_ANMELDEN = False
-# 0.9.51 (21.11.2026): EINE 403 ALLEIN IST KEIN ANMELDEFEHLER. Bis 0.9.50 verwarf jede 401 und jede 403 - auch an
-# einem einzelnen Endpunkt - die gemerkte Sitzung und meldete mit Benutzername und Passwort neu an, in jedem Lauf
-# aufs Neue (Befund aus Renault NG 2.1.40; dort am Geraet: 403 FUNCTIONAL err.func.privacy.on). myskoda 2.16.1
-# reicht die Ausnahme von aiohttp raise_for_status() weiter: Status, Grund und Kopfzeilen, KEIN Rumpf - eine
-# funktionale Kennung ist hier also nicht zu sehen. Belegt ist (myskoda Issue 627, Juli/September 2026): 403 an
-# einzelnen Endpunkten bei abgelaufener Berechtigung (LICENSE_EXPIRED), waehrend andere Endpunkte 200 liefern.
-# Deshalb: 401 und die Anmeldefehler der Bibliothek wie bisher; eine 403 verwirft nur, wenn in DIESEM Lauf kein
-# Abruf mit der Anmeldung geantwortet hat (anmeldung_verwerfen()).
-_ABGEWIESEN_403: list = []     # Stellen, die in diesem Lauf mit 403 abgewiesen wurden
-_ANTWORT_IM_LAUF = False       # hat in diesem Lauf irgendein Abruf mit dieser Anmeldung geantwortet?
-_403_GEMELDET: tuple = ()      # zuletzt protokollierte Menge (Eintritt und Ende je einmal)
 
 
 class WachsameRotation(RotatingFileHandler):
@@ -479,9 +447,7 @@ def log_einrichten(dauerlaeufer: bool = False) -> None:
     h.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
     _LOG.handlers = [h]
     _LOG.propagate = False
-    # Die Bibliothek protokolliert selbst reichlich; auf WARNING drosseln,
-    # damit die Logdatei lesbar bleibt.
-    for fremd in ("myskoda", "aiohttp", "asyncio", "urllib3"):
+    for fremd in ("asyncio", "urllib3"):
         logging.getLogger(fremd).setLevel(logging.WARNING)
 
 
@@ -677,7 +643,8 @@ def _mit_zweitschrift(datei: Path, zweit: Path, was: str) -> dict:
 def config() -> dict:
     c = dict(VORGABEN)
     c.update(_mit_zweitschrift(DATEI_CONFIG, DATEI_CONFIG_ZWEIT, "config"))
-    c["intervall"] = in_grenzen(c.get("intervall"), 60, 3600, 300)
+    c["intervall"] = in_grenzen(c.get("intervall"), 300, 3600, 300)
+    c["vins"] = str(c.get("vins") if c.get("vins") is not None else "")
     c["takt_stamm"] = in_grenzen(c.get("takt_stamm"), 1, 240, 12)
     c["takt_wartung"] = in_grenzen(c.get("takt_wartung"), 1, 240, 24)
     c["empf_alter"] = in_grenzen(c.get("empf_alter"), 0, 86400, VORGABEN["empf_alter"])
@@ -778,6 +745,7 @@ def zugang() -> dict:
     return {
         "email": str(z.get("email") or "").strip(),
         "passwort": str(z.get("passwort") or ""),
+        "api_schluessel": str(z.get("api_schluessel") or "").strip(),
     }
 
 
@@ -828,6 +796,8 @@ MQTT_OHNE_RETAIN = frozenset((
     "ok", "ts", "zaehler", "dienst",
     # Messwerte mit Zeitbezug: Leistung, Tempo, Restzeit, Temperatur
     "ladeleistung_kw", "ladetempo_kmh", "restzeit_min", "aussentemperatur",
+    # 0.9.57: freie Anfragen des Abfragekontingents je Fahrzeug.
+    "kontingent",
     # Aus einem mitgehoerten Preis oder Ueberschuss gerechnet - ein
     # behaltenes "1" empfaehle nach einem Ausfall mit dem Preis von gestern.
     "empfehlung",
@@ -855,6 +825,7 @@ MQTT_OHNE_RETAIN = frozenset((
 MQTT_OBEN = (
     "status/ok", "status/ts", "status/zaehler", "status/fehler_folge",
     "status/fehlertext", "status/dienst", "ok", "fahrzeuge", "empfehlung",
+    "status/schluessel_ablauf", "status/schluessel_tage",
 )
 
 # Die ALTLAST: jedes eigene Thema, das mqtt_ohne_retain() heute fluechtig
@@ -990,7 +961,7 @@ def mqtt_eigenes_thema(praefix: str, thema: str) -> str:
         return rest
     teile = rest.split("/")
     if (len(teile) == 2 and re.match(r"^fahrzeug[0-9]{1,2}$", teile[0])
-            and teile[1] in MQTT_FELDER + MQTT_TEXTFELDER + MQTT_SIGNALFELDER):
+            and teile[1] in MQTT_FELDER + MQTT_TEXTFELDER + MQTT_SIGNALFELDER + MQTT_ENTFALLEN):
         return rest
     return ""
 
@@ -1161,7 +1132,7 @@ def _udp_leeren(praefix: str) -> int:
         nummern = [str(i) for i in range(1, max(ganz(lox.get("anzahl_fahrzeuge"), 0), 4) + 1)]
     themen = list(MQTT_OBEN)
     for n in nummern:
-        themen += [f"fahrzeug{n}/{feld}" for feld in MQTT_FELDER + MQTT_TEXTFELDER]
+        themen += [f"fahrzeug{n}/{feld}" for feld in MQTT_FELDER + MQTT_TEXTFELDER + MQTT_ENTFALLEN]
     geschickt = 0
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1265,15 +1236,6 @@ def zahl(wert, nachkomma: int = 0):
     return round(f, nachkomma) if nachkomma else int(round(f))
 
 
-def hole(obj, *pfad):
-    """Folgt einer Attributkette und gibt None zurueck, sobald ein Glied fehlt."""
-    for name in pfad:
-        if obj is None:
-            return None
-        obj = getattr(obj, name, None)
-    return obj
-
-
 def text(wert) -> str:
     """Ein Enum-Wert als Zeichenkette, ohne den Klassennamen davor."""
     if wert is None:
@@ -1287,150 +1249,112 @@ def kennzahl(wert, tabelle: dict):
     return tabelle.get(t)
 
 
-def zeitstempel(wert):
-    """datetime -> Unix-Zeit in Sekunden, sonst None."""
-    if wert is None:
+def feld(obj, *pfad):
+    """Folgt einer Schluesselkette in der JSON-Antwort; None, sobald ein Glied fehlt."""
+    for name in pfad:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(name)
+    return obj
+
+
+def iso_zeit(wert):
+    """ISO 8601 der Schnittstelle (2026-06-12T07:30Z, mit Sekunden, Bruchteilen oder Versatz) -> Unix-Sekunden.
+    Ohne Zeitzone gilt UTC. Unlesbar -> None."""
+    if not isinstance(wert, str) or not wert.strip():
         return None
+    s = wert.strip()
+    if s[-1:] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s)
     try:
-        return int(wert.timestamp())
-    except (AttributeError, OSError, OverflowError, ValueError):
+        d = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    try:
+        return int(d.timestamp())
+    except (OverflowError, OSError, ValueError):
         return None
 
 
 # ---------------------------------------------------------------------------
-# Fehlermeldungen, die sagen, wer geantwortet hat
-#
-# Der nackte Fehlertext einer Bibliothek hilft niemandem. ECONNREFUSED
-# (erreichbar, aber nichts lauscht) bedeutet etwas voellig anderes als ein
-# Zeitueberlauf (nichts antwortet) oder EHOSTUNREACH (kein Weg dorthin).
+# Fehler der Schnittstelle
 # ---------------------------------------------------------------------------
-# Die Fehler, nach denen eine Neuanmeldung sinnvoll ist. AuthorizationFailedError
-# gehoert dazu: myskoda wirft ihn, wenn der Anmeldeablauf nicht wie erwartet zu Ende
-# kam - bei einem falschen Passwort ebenso wie bei einer Antwort ohne die erwartete
-# Weiterleitung oder einem abgewiesenen Refresh-Weg (myskoda 2.16.1, authorization.py;
-# 0.9.53, Issue #1). Ein Versuch mit Benutzername und Passwort klaert den Refresh-Fall -
-# und wenn der auch scheitert, steht die Ursache im Protokoll.
-ANMELDEFEHLER = ("TokenExpiredError", "NotAuthorizedError",
-                 "AuthorizationFailedError", "InvalidUrlError")
+class ApiFehler(Exception):
+    def __init__(self, status: int, art: str = "", detail: str = "", warten=None, netz: str = ""):
+        self.status = int(status)
+        self.art = art
+        self.detail = detail
+        self.warten = warten
+        self.netz = netz
+        super().__init__("HTTP %s %s" % (status, art) if status else (netz or "Netzfehler"))
 
 
-def ist_anmeldefehler(err: Exception) -> bool:
-    """401 oder ein Anmeldefehler der Bibliothek. Eine 403 allein nicht (0.9.51, siehe _ABGEWIESEN_403)."""
-    if type(err).__name__ in ANMELDEFEHLER:
-        return True
-    status = getattr(err, "status", None)
-    return status == 401
+def problem_art(daten) -> str:
+    t = str(daten.get("type") or "") if isinstance(daten, dict) else ""
+    if t.startswith(API_PROBLEM):
+        return t[len(API_PROBLEM):]
+    return "" if t in ("", "about:blank") else t[:80]
 
 
-def ist_abweisung_403(err: Exception) -> bool:
-    """HTTP 403 ohne Anmeldefehler der Bibliothek - entschieden wird erst am Ende des Laufs."""
-    return type(err).__name__ not in ANMELDEFEHLER and getattr(err, "status", None) == 403
-
-
-def anmeldung_vormerken(err: Exception, wo: str = "") -> None:
-    global _NEU_ANMELDEN
-    if ist_anmeldefehler(err):
-        _NEU_ANMELDEN = True
-    elif ist_abweisung_403(err):
-        _ABGEWIESEN_403.append(wo or "?")
-
-
-def antwort_vermerken() -> None:
-    """Ein Abruf hat mit der aktuellen Anmeldung geantwortet."""
-    global _ANTWORT_IM_LAUF
-    _ANTWORT_IM_LAUF = True
-
-
-def anmeldung_verwerfen(neu_anmelden: bool, abgewiesen: list, antwort: bool) -> bool:
-    """Verwerfen bei einem Anmeldefehler - oder wenn eine 403 kam und in diesem Lauf nichts geantwortet hat."""
-    return bool(neu_anmelden or (abgewiesen and not antwort))
-
-
-def abweisung_403_melden(abgewiesen: list) -> None:
-    """Eintritt (WARNING) und Ende (INFO) je einmal, dazwischen keine Zeile. Gerufen nur nach einem Lauf, in dem
-    etwas geantwortet hat und nichts verworfen wurde."""
-    global _403_GEMELDET
-    jetzt = tuple(sorted(set(abgewiesen)))
-    if jetzt and jetzt != _403_GEMELDET:
-        _LOG.warning("Die Skoda-Cloud weist %s mit HTTP 403 ab, andere Abrufe desselben Laufs wurden beantwortet. "
-                     "Das ist kein Anmeldefehler - die Anmeldung bleibt. Meist fehlt die Berechtigung fuer diese "
-                     "Funktion, etwa ein abgelaufener Dienst im Skoda-Konto (MySkoda-App).",
-                     ", ".join("'%s'" % n for n in jetzt))
-    elif not jetzt and _403_GEMELDET:
-        _LOG.info("Die Abweisung mit HTTP 403 (%s) ist vorbei.", ", ".join("'%s'" % n for n in _403_GEMELDET))
-    _403_GEMELDET = jetzt
-
-
-def ursache_text(err: BaseException) -> str:
-    """Klasse und Text der Ursache einer Ausnahme (__cause__, sonst __context__) fuer Protokoll und Status.
-    E-Mail-Adressen werden x@x, alles hinter ? oder # einer Adresse faellt weg (dort koennen Anmeldecodes
-    stehen), hoechstens 200 Zeichen, eine Zeile. Leer, wenn es keine Ursache gibt."""
-    u = err.__cause__ if err.__cause__ is not None else err.__context__
-    if u is None:
-        return ""
-    t = str(u)
+def kurztext(wert, laenge: int = 200) -> str:
+    t = " ".join(str(wert or "").split())
     t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "x@x", t)
-    t = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#'\"]*)[?#][^\s'\"]*", r"\1?...", t)
-    t = " ".join(t.split())[:200]
-    return "%s: %s" % (type(u).__name__, t) if t else type(u).__name__
+    return t[:laenge]
 
 
-def anmeldung_nicht_abgeschlossen(err: BaseException) -> str:
-    """Meldung fuer AuthorizationFailedError (0.9.53, Issue #1). Bis 0.9.52 hiess es "Benutzername oder
-    Passwort stimmen nicht" - das weiss das Plugin aber nicht: myskoda 2.16.1 wirft diesen Fehler fuer jeden
-    InvalidUrlClientError oder KeyError im ganzen Anmeldeablauf (etwa eine Antwort ohne Kopfzeile Location) und
-    wenn keine Sitzung entstand. Die Meldung nennt die Ursache und ein falsches Passwort nur als einen moeglichen
-    Grund."""
-    u = err.__cause__ if err.__cause__ is not None else err.__context__
-    ursache = ursache_text(err)
-    satz = ("Anmeldung bei Skoda nicht abgeschlossen: der Anmeldeablauf von myskoda ist nicht wie erwartet zu "
-            "Ende gekommen (AuthorizationFailedError).")
-    if u is None:
-        satz += " Eine Ursache hat myskoda nicht mitgegeben."
-    elif isinstance(u, KeyError):
-        satz += (" Eine Antwort des Anmeldedienstes trug nicht den erwarteten Eintrag (Ursache: %s) - meist "
-                 "fehlte die Weiterleitung, die der Ablauf erwartet." % ursache)
-    elif any("InvalidUrl" in k.__name__ for k in type(u).__mro__):
-        satz += (" Der Anmeldedienst leitete an eine Adresse weiter, der myskoda nicht folgen kann (Ursache: %s); "
-                 "myskoda nennt dafuer ein falsches Passwort als moegliche Ursache." % ursache)
-    else:
-        satz += " Ursache: %s." % ursache
-    return satz + (" Moegliche Gruende: ein falsches Passwort oder ein falscher Benutzername des MySkoda-Kontos "
-                   "(nicht eines Haendlerportals), eine offene Zustimmung in der MySkoda-App oder ein geaenderter "
-                   "Anmeldeablauf bei Skoda. Aus dem Fehler allein laesst sich das nicht unterscheiden.")
+def api_fehlertext(e: ApiFehler) -> str:
+    s, a = e.status, e.art
+    zusatz = (" Skoda: %s" % kurztext(e.detail)) if e.detail else ""
+    warten = (" Erneut nach %s s." % e.warten) if e.warten else ""
+    if not s:
+        return "Keine Verbindung zur Skoda-Schnittstelle: %s" % (e.netz or "unbekannter Netzfehler")
+    if a == "kontingent":
+        return e.detail
+    if s == 401 and a == "api-key-expired":
+        return ("Der API-Schluessel ist abgelaufen (api-key-expired). In der MySkoda-App einen neuen Schluessel "
+                "fuer das Fahrzeug anlegen und im Reiter Einstellungen eintragen. Bis dahin fragt der Dienst "
+                "nicht mehr ab." + zusatz)
+    if s == 401:
+        return ("Der API-Schluessel wird nicht angenommen (HTTP 401). Den Schluessel im Reiter Einstellungen "
+                "pruefen; einen neuen legt die MySkoda-App an. Bis dahin fragt der Dienst nicht mehr ab." + zusatz)
+    if a == "api-key-not-authorized":
+        return ("Der API-Schluessel ist fuer dieses Fahrzeug nicht freigegeben (api-key-not-authorized). In der "
+                "MySkoda-App beim Schluessel das Fahrzeug auswaehlen oder die VIN im Reiter Einstellungen "
+                "pruefen." + zusatz)
+    if a == "operation-not-authorized":
+        return "Das Fahrzeug lehnt den Vorgang fuer den Benutzer des Schluessels ab (operation-not-authorized)." + zusatz
+    if a == "operation-disabled":
+        return "Die Funktion ist am Fahrzeug derzeit abgeschaltet (operation-disabled)." + zusatz
+    if a == "operation-not-supported":
+        return "Das Fahrzeug beherrscht diese Funktion nicht (operation-not-supported)." + zusatz
+    if a == "rate-limit-exceeded":
+        return "Das Abfragekontingent des Schluessels ist erschoepft (rate-limit-exceeded)." + warten
+    if a == "vehicle-not-accepting-requests":
+        return ("Das Fahrzeug nimmt gerade keine Anfragen an (vehicle-not-accepting-requests), etwa wegen "
+                "niedriger Batterie." + warten)
+    if s == 429:
+        return "Zu viele Anfragen (HTTP 429)." + warten
+    if s == 404:
+        return "Skoda kennt kein Fahrzeug mit dieser VIN (HTTP 404). Die VIN im Reiter Einstellungen pruefen." + zusatz
+    if s in (400, 422):
+        return "Skoda hat die Anfrage abgewiesen (HTTP %d%s).%s" % (s, ", " + a if a else "", zusatz)
+    if s >= 500:
+        return "Die Skoda-Schnittstelle meldet einen eigenen Fehler (HTTP %d). Das liegt nicht am LoxBerry.%s" % (s, warten)
+    return "Skoda antwortet mit HTTP %d%s.%s" % (s, " (" + a + ")" if a else "", zusatz)
 
 
 def fehlertext(err: Exception) -> str:
+    if isinstance(err, ApiFehler):
+        return api_fehlertext(err)
     name = type(err).__name__
     inhalt = str(err) or name
-    klein = inhalt.lower()
-
-    if isinstance(err, asyncio.TimeoutError) or name == "TimeoutError":
-        return ("Zeitueberlauf: die Skoda-Cloud hat nicht geantwortet. Meist eine gestoerte "
+    if isinstance(err, asyncio.TimeoutError) or name in ("TimeoutError", "timeout"):
+        return ("Zeitueberlauf: die Skoda-Schnittstelle hat nicht geantwortet. Meist eine gestoerte "
                 "Internetverbindung oder eine Stoerung beim Anbieter.")
-    if name in ("TermsAndConditionsError",):
-        return ("Skoda verlangt die Zustimmung zu neuen Nutzungsbedingungen. Einmal in der "
-                "MySkoda-App anmelden und dort zustimmen, danach geht es hier weiter.")
-    if name in ("MarketingConsentError",):
-        return ("Skoda verlangt eine Angabe zur Werbeeinwilligung. Einmal in der MySkoda-App "
-                "anmelden und die Abfrage beantworten.")
-    if name == "AuthorizationFailedError":
-        return anmeldung_nicht_abgeschlossen(err)
-    if name == "NotAuthorizedError":
-        return ("Nicht angemeldet: myskoda hatte in diesem Moment keine gueltige Anmeldung "
-                "(NotAuthorizedError). Der Dienst meldet sich beim naechsten Versuch neu an. Ob "
-                "Benutzername und Passwort stimmen, laesst sich daraus nicht erkennen.")
-    if name == "TokenExpiredError":
-        return ("Die gespeicherte Sitzung ist abgelaufen. Der Dienst meldet sich beim naechsten "
-                "Versuch neu mit Benutzername und Passwort an.")
-    if name == "BrandError":
-        return "Das Konto gehoert nicht zur Marke Skoda."
-    if name == "CSRFError":
-        return ("Die Anmeldeseite von Skoda sah anders aus als erwartet. Das passiert, wenn "
-                "Skoda den Anmeldevorgang umbaut - dann hilft nur eine neuere Fassung von myskoda.")
-
-    grund = getattr(err, "os_error", None)
-    errno = getattr(grund, "errno", None) if grund is not None else getattr(err, "errno", None)
+    errno = getattr(err, "errno", None)
     if errno == 111:
         return ("Verbindung abgewiesen (ECONNREFUSED): der Gegenstelle ist der Port bekannt, "
                 "aber es lauscht nichts.")
@@ -1438,215 +1362,136 @@ def fehlertext(err: Exception) -> str:
         return "Kein Weg zum Ziel (EHOSTUNREACH): Netzwerk und Standardroute des LoxBerry pruefen."
     if errno in (-2, -3):
         return "Namensaufloesung fehlgeschlagen: der DNS-Server des LoxBerry antwortet nicht."
-
-    status = getattr(err, "status", None)
-    if status == 429 or "429" in inhalt or "too many requests" in klein:
-        return ("Die Skoda-Cloud hat wegen zu vieler Anfragen abgewiesen (429). Den Takt in den "
-                "Einstellungen vergroessern; unter 5 Minuten ist erfahrungsgemaess zu dicht.")
-    if status in (401, 403) or "401" in inhalt:
-        return ("Die Skoda-Cloud hat die Anfrage nicht angenommen (nicht angemeldet oder keine "
-                "Berechtigung). Zugangsdaten pruefen; bei S-PIN-pflichtigen Befehlen die S-PIN.")
-    if status == 404:
-        return ("Die Skoda-Cloud kennt diesen Abruf fuer dieses Fahrzeug nicht (404). Meist "
-                "beherrscht das Fahrzeug die Funktion nicht.")
-    if status and 500 <= int(status) < 600:
-        return f"Die Skoda-Cloud meldet einen eigenen Fehler (HTTP {status}). Das liegt nicht am LoxBerry."
-    if "<html" in klein or "<!doctype" in klein:
-        return ("Es kam HTML statt JSON zurueck - geantwortet hat also ein vorgelagerter Dienst "
-                "(Proxy, Portal, Fehlerseite), nicht die Skoda-Schnittstelle. Die Anmeldung "
-                "selbst ist damit nicht der Fehler.")
-    return f"{name}: {inhalt}"
+    return f"{name}: {kurztext(inhalt)}"
 
 
 # ---------------------------------------------------------------------------
-# Abbilden der Antworten auf flache Felder
+# Abbilden der Antwort auf flache Felder
 #
-# Ein eigener Abschnitt je Endpunkt. Faellt ein Endpunkt aus, bleiben genau
-# seine Felder leer - die uebrigen stehen weiter zur Verfuegung.
+# Ein Teil, der in der Antwort fehlt, laesst seine Felder leer (None); ein
+# fehlendes Feld heisst "unbekannt", nie ein bestimmter Wert.
 # ---------------------------------------------------------------------------
-def abbild_info(info) -> dict:
-    spec = hole(info, "specification")
-    return {
-        "name": str(hole(info, "name") or ""),
-        "modell": str(hole(spec, "model") or ""),
-        "modellname": info.get_model_name() if hasattr(info, "get_model_name") else "",
-        "titel": str(hole(spec, "title") or ""),
-        "baujahr": str(hole(spec, "model_year") or ""),
-        "karosserie": text(hole(spec, "body")),
-        "motorart": text(hole(spec, "engine", "type")),
-        "leistung_kw": zahl(hole(spec, "engine", "power")),
-        "hubraum_l": zahl(hole(spec, "engine", "capacity_in_liters"), 1),
-        "getriebe": str(hole(spec, "gearbox", "type") or ""),
-        "batterie_kwh": zahl(hole(spec, "battery", "capacity")),
-        "ladeleistung_max_kw": zahl(hole(spec, "max_charging_power")),
-        "kennzeichen": str(hole(info, "license_plate") or ""),
-        "software": str(hole(info, "software_version") or ""),
-        "zustand": text(hole(info, "state")),
-    }
-
-
-def abbild_reichweite(dr) -> dict:
-    prim = hole(dr, "primary_engine_range")
-    sek = hole(dr, "secondary_engine_range")
-    return {
-        "reichweite_km": zahl(hole(dr, "total_range_in_km")),
-        "antrieb": text(hole(dr, "car_type")),
-        "motorart_primaer": text(hole(prim, "engine_type")),
-        "soc": zahl(hole(prim, "current_soc_in_percent")),
-        "tank_prozent": zahl(hole(prim, "current_fuel_level_in_percent")),
-        "reichweite_primaer_km": zahl(hole(prim, "remaining_range_in_km")),
-        "motorart_sekundaer": text(hole(sek, "engine_type")),
-        "soc_sekundaer": zahl(hole(sek, "current_soc_in_percent")),
-        "tank_sekundaer_prozent": zahl(hole(sek, "current_fuel_level_in_percent")),
-        "reichweite_sekundaer_km": zahl(hole(sek, "remaining_range_in_km")),
-        "adblue_km": zahl(hole(dr, "ad_blue_range")),
-    }
-
-
-def abbild_laden(ch) -> dict:
-    st = hole(ch, "status")
-    se = hole(ch, "settings")
-    return {
-        "soc": zahl(hole(st, "battery", "state_of_charge_in_percent")),
-        # Die Reichweite kommt hier in METERN. Sie wird in fahrzeug_abrufen()
-        # umgerechnet, damit die Umrechnung an einer Stelle steht.
-        "reichweite_batterie_km": None,
-        "ladezustand": text(hole(st, "state")),
-        "laedt": kennzahl(hole(st, "state"), LADEN_AN),
-        "ladeleistung_kw": zahl(hole(st, "charge_power_in_kw"), 1),
-        "ladetempo_kmh": zahl(hole(st, "charging_rate_in_kilometers_per_hour"), 1),
-        "ladeart": text(hole(st, "charge_type")),
-        "restzeit_min": zahl(hole(st, "remaining_time_to_fully_charged_in_minutes")),
-        "ladegrenze": zahl(hole(se, "target_state_of_charge_in_percent")),
-        "lademodus": text(hole(se, "preferred_charge_mode")),
-        "strom_ac": text(hole(se, "max_charge_current_ac")),
-        "schonladen": text(hole(se, "charging_care_mode")),
-        "stecker_entriegeln": text(hole(se, "auto_unlock_plug_when_charged")),
-        "am_gespeicherten_ort": ja_nein(hole(ch, "is_vehicle_in_saved_location")),
-    }
-
-
-def abbild_status(st) -> dict:
-    ue = hole(st, "overall")
-    de = hole(st, "detail")
-    d = {
-        "verriegelt": kennzahl(hole(ue, "locked"), VERRIEGELT),
-        "tueren_verriegelt": kennzahl(hole(ue, "doors_locked"), VERRIEGELT),
-        "tueren_offen": kennzahl(hole(ue, "doors"), OFFEN_ZU),
-        "fenster_offen": kennzahl(hole(ue, "windows"), OFFEN_ZU),
-        "licht_an": kennzahl(hole(ue, "lights"), AN_AUS),
-        "motorhaube_offen": kennzahl(hole(de, "bonnet"), OFFEN_ZU),
-        "kofferraum_offen": kennzahl(hole(de, "trunk"), OFFEN_ZU),
-        "schiebedach_offen": kennzahl(hole(de, "sunroof"), OFFEN_ZU),
-        "verriegelung_text": text(hole(ue, "locked")),
-        "tueren_text": text(hole(ue, "doors")),
-        "fenster_text": text(hole(ue, "windows")),
-    }
-    # Die Einzeltueren leitet die Bibliothek aus der Bildadresse ab. Das kann
-    # scheitern; dann bleiben die Felder leer statt falsch.
-    for feld, name in (("tuer_vorn_links", "left_front_door"),
-                       ("tuer_vorn_rechts", "right_front_door"),
-                       ("tuer_hinten_links", "left_back_door"),
-                       ("tuer_hinten_rechts", "right_back_door")):
-        try:
-            wert = getattr(st, name)
-            # 'int(...) or None' stand hier bis 0.9.12 - und 0 or None ergibt
-            # None. Der Wert 0, also 'Tuer geschlossen', konnte damit nie
-            # herauskommen; getroffen wurde der Normalzustand statt eines
-            # Fehlwertes.
-            d[feld] = int(getattr(wert, "value", wert))
-        except Exception:  # noqa: BLE001 - eine unlesbare Bildadresse ist kein Grund abzubrechen
-            d[feld] = None
-    return d
-
-
-def abbild_klima(ac) -> dict:
-    return {
-        "klima_zustand": text(hole(ac, "state")),
-        "klima_an": kennzahl(hole(ac, "state"), KLIMA_AN),
-        "zieltemperatur": zahl(hole(ac, "target_temperature", "temperature_value"), 1),
-        "aussentemperatur": zahl(hole(ac, "outside_temperature", "temperature_value"), 1),
-        "scheibe_vorn": kennzahl(hole(ac, "window_heating_state", "front"), AN_AUS),
-        "scheibe_hinten": kennzahl(hole(ac, "window_heating_state", "rear"), AN_AUS),
-        "kabel_verbunden": kennzahl(hole(ac, "charger_connection_state"), KABEL),
-        "stecker_verriegelt": text(hole(ac, "charger_lock_state")),
-        "waermequelle": text(hole(ac, "heater_source")),
-        "sitzheizung_vorn_links": ja_nein(hole(ac, "seat_heating_activated", "front_left")),
-        "sitzheizung_vorn_rechts": ja_nein(hole(ac, "seat_heating_activated", "front_right")),
-        "ziel_erreicht_um": zeitstempel(hole(ac, "estimated_date_time_to_reach_target_temperature")),
-    }
-
-
-def abbild_position(pos) -> dict:
-    d = {"breite": None, "laenge": None, "ort": "", "strasse": "", "adresse": ""}
-    for p in (hole(pos, "positions") or []):
-        if text(hole(p, "type")).upper() != "VEHICLE":
-            continue
-        d["breite"] = zahl(hole(p, "gps_coordinates", "latitude"), 6)
-        d["laenge"] = zahl(hole(p, "gps_coordinates", "longitude"), 6)
-        adr = hole(p, "address")
-        if adr is not None:
-            d["ort"] = str(hole(adr, "city") or "")
-            d["strasse"] = " ".join(x for x in (str(hole(adr, "street") or ""),
-                                                str(hole(adr, "house_number") or "")) if x)
-            d["adresse"] = ", ".join(x for x in (d["strasse"], d["ort"]) if x)
-        break
-    return d
-
-
-def abbild_gesundheit(he) -> dict:
-    lampen = hole(he, "warning_lights") or []
-    kategorien = []
-    for w in lampen:
-        k = text(hole(w, "category"))
-        if k:
-            kategorien.append(k)
-    return {
-        "kilometerstand": zahl(hole(he, "mileage_in_km")),
-        "warnleuchten": len(lampen),
-        "warnleuchten_text": ", ".join(kategorien),
-    }
-
-
-def abbild_wartung(ma) -> dict:
-    r = hole(ma, "maintenance_report")
-    return {
-        "inspektion_tage": zahl(hole(r, "inspection_due_in_days")),
-        "inspektion_km": zahl(hole(r, "inspection_due_in_km")),
-        "oelservice_tage": zahl(hole(r, "oil_service_due_in_days")),
-        "oelservice_km": zahl(hole(r, "oil_service_due_in_km")),
-        "kilometerstand_wartung": zahl(hole(r, "mileage_in_km")),
-    }
-
-
 def ja_nein(wert):
-    """Wahrheitswert als 1/0 - und ein fehlendes Feld als None.
-
-    Bis 0.9.12 stand in abbild_verbindung() zweimal die kurze Form
-    '1 if hole(...) else 0'. Fehlt das Feld in der Antwort, liefert hole()
-    None, und daraus wurde eine 0 beziehungsweise - bei 'unreachable' mit
-    umgedrehter Frage - eine 1: 'Fahrzeug erreichbar', obwohl es niemand
-    wusste. Genau davor warnt dieses Skript an fuenf anderen Stellen. Dass
-    'zuendung_an' drei Zeilen weiter sorgfaeltig behandelt war, zeigt, dass
-    es ein Versehen war und keine Absicht.
-    """
+    """Wahrheitswert als 1/0 - ein fehlendes Feld als None."""
     if wert is None:
         return None
     return 1 if wert else 0
 
 
-def abbild_verbindung(vs) -> dict:
-    unerreichbar = hole(vs, "unreachable")
+def grad_celsius(t):
+    w = zahl(feld(t, "value"), 1)
+    if w is None:
+        return None
+    einheit = str(feld(t, "unit") or "").upper()
+    if einheit == "CELSIUS":
+        return w
+    if einheit == "FAHRENHEIT":
+        return round((w - 32) * 5 / 9, 1)
+    return None
+
+
+def abbild_info(v: dict) -> dict:
     return {
-        "erreichbar": None if unerreichbar is None else (0 if unerreichbar else 1),
-        "in_bewegung": ja_nein(hole(vs, "in_motion")),
-        "zuendung_an": ja_nein(hole(vs, "ignition_on")),
+        "name": str(feld(v, "name") or ""),
+        "kennzeichen": str(feld(v, "licensePlate") or ""),
     }
 
 
-# ---------------------------------------------------------------------------
-# Verlauf (Ladezustand beziehungsweise Tankfuellstand ueber den Tag)
-# ---------------------------------------------------------------------------
+def abbild_reichweite(fs) -> dict:
+    prim = feld(fs, "primaryEngineRange")
+    sek = feld(fs, "secondaryEngineRange")
+    return {
+        "reichweite_km": zahl(feld(fs, "totalRangeInKm")),
+        "antrieb": text(feld(fs, "carType")),
+        "motorart_primaer": text(feld(prim, "engineType")),
+        "soc": zahl(feld(prim, "currentSoCInPercent")),
+        "tank_prozent": zahl(feld(prim, "currentFuelLevelInPercent")),
+        "reichweite_primaer_km": zahl(feld(prim, "remainingRangeInKm")),
+        "motorart_sekundaer": text(feld(sek, "engineType")),
+        "soc_sekundaer": zahl(feld(sek, "currentSoCInPercent")),
+        "tank_sekundaer_prozent": zahl(feld(sek, "currentFuelLevelInPercent")),
+        "reichweite_sekundaer_km": zahl(feld(sek, "remainingRangeInKm")),
+        "adblue_km": zahl(feld(fs, "adBlueRange")),
+    }
+
+
+def abbild_laden(ch) -> dict:
+    st = feld(ch, "status")
+    se = feld(ch, "settings")
+    meter = zahl(feld(st, "battery", "remainingCruisingRangeInMeters"))
+    return {
+        "soc": zahl(feld(st, "battery", "stateOfChargeInPercent")),
+        "reichweite_batterie_km": None if meter is None else zahl(meter / 1000),
+        "ladezustand": text(feld(st, "state")),
+        "laedt": kennzahl(feld(st, "state"), LADEN_AN),
+        "ladeleistung_kw": zahl(feld(st, "chargePowerInKw"), 1),
+        "ladetempo_kmh": zahl(feld(st, "chargingRateInKilometersPerHour"), 1),
+        "ladeart": text(feld(st, "chargeType")),
+        "restzeit_min": zahl(feld(st, "remainingTimeToFullyChargedInMinutes")),
+        "voll_um": iso_zeit(feld(st, "fullyChargedAt")),
+        "ladefehler": text(feld(st, "chargingErrorReason")),
+        "kabel_verbunden": kennzahl(feld(st, "plugConnectionState"), KABEL),
+        "stecker_verriegelt": text(feld(st, "plugLockState")),
+        "ladegrenze": zahl(feld(se, "targetStateOfChargeInPercent")),
+        "lademodus": text(feld(se, "preferredChargeMode")),
+        "strom_ac": text(feld(se, "maxChargeCurrentAc")),
+        "schonladen": text(feld(se, "chargingCareMode")),
+        "stecker_entriegeln": text(feld(se, "autoUnlockPlugWhenCharged")),
+        "am_gespeicherten_ort": ja_nein(feld(ch, "isVehicleInSavedLocation")),
+    }
+
+
+def abbild_status(st) -> dict:
+    ue = feld(st, "overall")
+    de = feld(st, "detail")
+    return {
+        "verriegelt": kennzahl(feld(ue, "locked"), VERRIEGELT),
+        "tueren_verriegelt": kennzahl(feld(ue, "doorsLocked"), VERRIEGELT),
+        "tueren_offen": kennzahl(feld(ue, "doors"), OFFEN_ZU),
+        "fenster_offen": kennzahl(feld(ue, "windows"), OFFEN_ZU),
+        "licht_an": kennzahl(feld(ue, "lights"), AN_AUS),
+        "motorhaube_offen": kennzahl(feld(de, "bonnet"), OFFEN_ZU),
+        "kofferraum_offen": kennzahl(feld(de, "trunk"), OFFEN_ZU),
+        "schiebedach_offen": kennzahl(feld(de, "sunroof"), OFFEN_ZU),
+        "verriegelung_text": text(feld(ue, "locked")),
+        "tueren_text": text(feld(ue, "doors")),
+        "fenster_text": text(feld(ue, "windows")),
+    }
+
+
+def abbild_klima(ac) -> dict:
+    return {
+        "klima_zustand": text(feld(ac, "state")),
+        "klima_an": kennzahl(feld(ac, "state"), KLIMA_AN),
+        "zieltemperatur": grad_celsius(feld(ac, "targetTemperature")),
+        "scheibe_vorn": kennzahl(feld(ac, "windowHeating", "front"), AN_AUS),
+        "scheibe_hinten": kennzahl(feld(ac, "windowHeating", "rear"), AN_AUS),
+        "ziel_erreicht_um": iso_zeit(feld(ac, "estimatedReachOfTargetTemperatureAt")),
+        "klima_ohne_strom": ja_nein(feld(ac, "airConditioningWithoutExternalPower")),
+    }
+
+
+def abbild_position(pos) -> dict:
+    return {
+        "in_bewegung": kennzahl(feld(pos, "state"), BEWEGUNG),
+        "breite": zahl(feld(pos, "gpsCoordinates", "latitude"), 6),
+        "laenge": zahl(feld(pos, "gpsCoordinates", "longitude"), 6),
+        "adresse": kurztext(feld(pos, "formattedAddress"), 300),
+    }
+
+
+def abbild_operationen(liste) -> dict:
+    aus = {}
+    for o in liste if isinstance(liste, list) else []:
+        name = str(feld(o, "name") or "")
+        if not name:
+            continue
+        aus[name] = {"spin": 1 if feld(o, "requiresSpin") else 0,
+                     "parameter": [str(feld(p, "name") or "") for p in (feld(o, "vehicleDependentParameters") or [])
+                                   if isinstance(p, dict)]}
+    return aus
+
+
 def verlauf_anhaengen(nummer: int, soc, reichweite, tage: int, tank=None) -> None:
     """Eine Zeile je Messpunkt: ts;soc;reichweite;tank
 
@@ -3268,11 +3113,11 @@ def signal_test() -> tuple:
 # ---- Der Wartetakt (alle 10 s) ----
 async def auftrag_ausfuehren(ms, vins: list, cfg: dict, b: dict) -> tuple:
     """Ein Auftrag des Dienstes selbst (Vorklima, Ankunft) - derselbe Weg wie die Warteschlange:
-    befehl_ausfuehren() mit Grenze, Neuanmeldung bei 401, Buchung in der Stundenbremse bei Erfolg."""
+    befehl_ausfuehren() mit Grenze, Sperre bei 401, Buchung in der Stundenbremse bei Erfolg."""
     try:
         ok, meldung, zusatz = await asyncio.wait_for(befehl_ausfuehren(ms, vins, cfg, b), timeout=GRENZE_BEFEHL)
     except Exception as err:  # noqa: BLE001
-        anmeldung_vormerken(err, "auftrag")
+        befehl_fehler_vermerken(err, vin_waehlen(vins, b.get("fahrzeug")) if vins else None)
         ok, meldung, zusatz = 0, fehlertext(err), {}
     if ok == 1 and zusatz.get("vin"):
         _BREMSE.befehl_buchen(f"{b.get('aktion')}@{zusatz['vin']}", f"{b.get('temp', '')}|{b.get('prozent', '')}")
@@ -3456,6 +3301,259 @@ def antwort_schreiben(kennung: str, ok: int, meldung: str, zusatz: dict | None =
 
 
 # ---------------------------------------------------------------------------
+# Abfragekontingent je VIN (MySkoda Public API: derzeit 20 Anfragen je Stunde
+# und VIN, Fehlantworten zaehlen mit). Massgeblich sind die Koepfe
+# RateLimit-Limit/-Remaining/-Reset und bei 429 Retry-After; daneben zaehlt
+# der Dienst jede eigene Anfrage der letzten Stunde. Es gilt der kleinere Rest.
+# Die Datei teilen Dienst und Reiter Test (--schluessel-test).
+# ---------------------------------------------------------------------------
+def kopf_zahl(koepfe: dict, name: str):
+    w = str(koepfe.get(name.lower(), "")).strip()
+    m = re.match(r"^-?[0-9]+", w)
+    return int(m.group(0)) if m else None
+
+
+def zeitpunkt_lesen(roh: str):
+    """ISO 8601, Unix-Sekunden oder -Millisekunden, HTTP-Datum -> Unix-Sekunden, sonst None."""
+    ts = iso_zeit(roh)
+    if ts is None and re.fullmatch(r"[0-9]{9,13}", roh or ""):
+        ts = int(roh) // (1000 if len(roh) > 11 else 1)
+    if ts is None and roh:
+        try:
+            d = email.utils.parsedate_to_datetime(roh)
+            ts = int(d.replace(tzinfo=d.tzinfo or datetime.timezone.utc).timestamp())
+        except (TypeError, ValueError, IndexError):
+            ts = None
+    return ts
+
+
+def warten_lesen(wert, jetzt: float):
+    """Retry-After: Sekunden oder HTTP-Datum -> Sekunden (>= 1), sonst None."""
+    s = str(wert or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"[0-9]{1,7}", s):
+        return max(1, int(s))
+    try:
+        d = email.utils.parsedate_to_datetime(s)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if d is None:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return max(1, int(d.timestamp() - jetzt))
+
+
+class Kontingent:
+    def __init__(self, datei: Path = None):
+        self.datei = datei or DATEI_KONTINGENT
+        self.stand: dict = {}
+
+    def laden(self) -> None:
+        d = json_lesen(self.datei)
+        self.stand = d if isinstance(d, dict) else {}
+        if not isinstance(self.stand.get("fahrzeuge"), dict):
+            self.stand["fahrzeuge"] = {}
+
+    def speichern(self) -> None:
+        json_schreiben(self.datei, self.stand, rechte=0o600)
+
+    def _fz(self, vin: str) -> dict:
+        f = self.stand.setdefault("fahrzeuge", {}).setdefault(vin, {})
+        if not isinstance(f.get("anfragen"), list):
+            f["anfragen"] = []
+        return f
+
+    def lage(self, vin: str, jetzt: float = None) -> dict:
+        jetzt = time.time() if jetzt is None else jetzt
+        f = self._fz(vin)
+        f["anfragen"] = [t for t in f["anfragen"] if isinstance(t, (int, float)) and jetzt - 3600 < t <= jetzt + 60]
+        grenze = f.get("grenze") if isinstance(f.get("grenze"), int) and f.get("grenze") > 0 else KONTINGENT_GRENZE
+        rest = grenze - len(f["anfragen"])
+        reset_bis = f.get("reset_bis") if isinstance(f.get("reset_bis"), (int, float)) else 0
+        if isinstance(f.get("rest"), int) and reset_bis > jetzt:
+            rest = min(rest, f["rest"])
+        sperre = f.get("sperre_bis") if isinstance(f.get("sperre_bis"), (int, float)) else 0
+        if rest <= 0:
+            frei_ab = reset_bis if reset_bis > jetzt else (min(f["anfragen"]) + 3600 if f["anfragen"] else 0)
+            sperre = max(sperre, frei_ab)
+        return {"grenze": grenze, "rest": max(0, rest), "sperre_bis": int(sperre) if sperre > jetzt else 0,
+                "eigen": len(f["anfragen"]), "grund": str(f.get("grund") or "")}
+
+    def erlaubt(self, vin: str, zweck: str, jetzt: float = None) -> tuple:
+        jetzt = time.time() if jetzt is None else jetzt
+        self.laden()
+        lg = self.lage(vin, jetzt)
+        if lg["sperre_bis"]:
+            return (False, "Fuer %s ist bis %s keine Anfrage erlaubt (noch %d s%s)." % (
+                vin_kurz(vin), time.strftime("%H:%M:%S", time.localtime(lg["sperre_bis"])),
+                lg["sperre_bis"] - int(jetzt), ", " + lg["grund"] if lg["grund"] else ""))
+        noetig = KONTINGENT_RESERVE + 1 if zweck == "abruf" else 1
+        if lg["rest"] < noetig:
+            if zweck == "abruf":
+                return (False, "Abruf fuer %s ausgelassen: vom Kontingent (%d je Stunde) sind %d Anfragen frei, "
+                               "%d bleiben fuer Befehle zurueck." % (vin_kurz(vin), lg["grenze"], lg["rest"],
+                                                                     KONTINGENT_RESERVE))
+            return (False, "Das Kontingent fuer %s ist erschoepft (%d je Stunde)." % (vin_kurz(vin), lg["grenze"]))
+        return (True, "")
+
+    def buchen(self, vin: str, status: int, koepfe: dict, jetzt: float = None) -> None:
+        jetzt = time.time() if jetzt is None else jetzt
+        self.laden()
+        f = self._fz(vin)
+        f["anfragen"].append(int(jetzt))
+        grenze = kopf_zahl(koepfe, "RateLimit-Limit")
+        rest = kopf_zahl(koepfe, "RateLimit-Remaining")
+        reset = kopf_zahl(koepfe, "RateLimit-Reset")
+        if grenze is not None and grenze > 0:
+            f["grenze"] = grenze
+        if rest is not None:
+            f["rest"] = max(0, rest)
+            f["rest_ts"] = int(jetzt)
+        if reset is not None and reset >= 0:
+            f["reset_bis"] = int(reset if reset > 1000000000 else jetzt + reset)
+        if status == 429:
+            w = warten_lesen(koepfe.get("retry-after"), jetzt)
+            f["sperre_bis"] = int(jetzt + (w if w is not None else 3600))
+            f["grund"] = "HTTP 429" + ("" if w is not None else ", ohne Retry-After: eine Stunde angenommen")
+        elif status and status < 400:
+            f["grund"] = ""
+        f["letzter_status"] = int(status)
+        f["letzte_anfrage"] = int(jetzt)
+        self.speichern()
+
+    def schluessel_merken(self, koepfe: dict, jetzt: float = None) -> None:
+        roh = str(koepfe.get("x-api-key-expires-at", "")).strip()
+        ts = zeitpunkt_lesen(roh)
+        if ts is None:
+            return
+        self.laden()
+        self.stand["schluessel_ablauf"] = ts
+        self.stand["schluessel_ablauf_text"] = roh[:40]
+        self.stand["schluessel_stand"] = int(time.time() if jetzt is None else jetzt)
+        self.speichern()
+
+    def schluessel_ablauf(self):
+        self.laden()
+        ts = self.stand.get("schluessel_ablauf")
+        return int(ts) if isinstance(ts, (int, float)) and ts > 0 else None
+
+
+def schluessel_tage(ablauf, jetzt: float = None):
+    if ablauf is None:
+        return None
+    jetzt = time.time() if jetzt is None else jetzt
+    return int(math.floor((ablauf - jetzt) / 86400))
+
+
+def vin_kurz(vin: str) -> str:
+    return "VIN ..." + str(vin)[-6:]
+
+
+_KONTINGENT = Kontingent()
+_KONTINGENT_GEMELDET: dict = {}
+
+
+def kontingent_melden(vin: str, lage: str, text_: str) -> None:
+    """Je VIN eine Protokollzeile je Wechsel der Lage (frei, knapp, gesperrt)."""
+    if _KONTINGENT_GEMELDET.get(vin) == lage:
+        return
+    alt = _KONTINGENT_GEMELDET.get(vin)
+    _KONTINGENT_GEMELDET[vin] = lage
+    if lage == "frei":
+        if alt is not None:
+            _LOG.info("Kontingent fuer %s wieder frei.", vin_kurz(vin))
+        return
+    _LOG.warning("%s", text_)
+
+
+class Schnittstelle:
+    """Die REST-Aufrufe der MySkoda Public API mit der Standardbibliothek."""
+
+    def __init__(self, schluessel: str, kontingent: Kontingent, basis: str = None):
+        self._schluessel = schluessel
+        self.kontingent = kontingent
+        self.basis = basis or api_basis()
+
+    def anfrage(self, methode: str, pfad: str, vin: str, koerper=None, grenze: int = GRENZE_ABRUF) -> tuple:
+        daten_roh = None if koerper is None else json.dumps(koerper).encode("utf-8")
+        kopf = {"X-API-Key": self._schluessel, "Accept": "application/json",
+                "User-Agent": "LoxBerry-Plugin-SkodaConnect"}
+        if daten_roh is not None:
+            kopf["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.basis + pfad, data=daten_roh, method=methode, headers=kopf)
+        beginn = time.time()
+        status, koepfe, roh = 0, {}, b""
+        try:
+            with urllib.request.urlopen(req, timeout=grenze) as r:
+                status = int(r.status)
+                koepfe = {k.lower(): v for k, v in r.headers.items()}
+                roh = r.read(4000000)
+        except urllib.error.HTTPError as e:
+            status = int(e.code)
+            koepfe = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+            try:
+                roh = e.read(1000000)
+            except OSError:
+                roh = b""
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.kontingent.buchen(vin, 0, {})
+            grund = getattr(e, "reason", e)
+            raise ApiFehler(0, netz=fehlertext(grund) if isinstance(grund, BaseException) else kurztext(grund))
+        try:
+            uhrabgleich.uhr_merken(str(PDATA), uhrabgleich.uhr_datum_lesen(koepfe.get("date")),
+                                   int((time.time() - beginn) * 1000), "skoda")
+        except Exception:  # noqa: BLE001
+            pass
+        self.kontingent.buchen(vin, status, koepfe)
+        daten = None
+        if roh:
+            try:
+                daten = json.loads(roh.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                daten = None
+        if 200 <= status < 300:
+            self.kontingent.schluessel_merken(koepfe)
+            return status, daten, koepfe
+        w = warten_lesen(koepfe.get("retry-after"), time.time())
+        raise ApiFehler(status, problem_art(daten),
+                        str(daten.get("detail") or daten.get("title") or "") if isinstance(daten, dict) else "", w)
+
+    def fahrzeug(self, vin: str) -> tuple:
+        status, daten, koepfe = self.anfrage("GET", "/api/v1/vehicles/" + vin, vin)
+        if not isinstance(daten, dict) or not isinstance(daten.get("vehicle"), dict):
+            raise ApiFehler(status or 0, "antwort", "Die Antwort traegt keinen Teil 'vehicle'.")
+        return daten
+
+    def befehl(self, methode: str, vin: str, teil: str, koerper=None) -> int:
+        status, _d, _k = self.anfrage(methode, "/api/v1/vehicles/%s/%s" % (vin, teil), vin, koerper, GRENZE_BEFEHL)
+        return status
+
+
+async def im_faden(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(None, functools.partial(fn, *args))
+
+
+def schluessel_kennung(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16] if s else ""
+
+
+def alte_sitzung_entfernen() -> None:
+    """Der Refresh-Token einer Fassung bis 0.9.56 (myskoda) wird nicht mehr gebraucht."""
+    try:
+        if DATEI_SITZUNG_ALT.is_file():
+            n = DATEI_SITZUNG_ALT.stat().st_size
+            with open(DATEI_SITZUNG_ALT, "r+b") as h:
+                h.write(b"0" * n)
+            DATEI_SITZUNG_ALT.unlink()
+            _LOG.info("Die gemerkte Sitzung der Anmeldung mit Benutzername und Passwort (sitzung.json) "
+                      "wird nicht mehr gebraucht und wurde entfernt.")
+    except OSError as err:
+        melde_gebremst("sitzung_alt", "sitzung.json liess sich nicht entfernen: %s" % err, 86400)
+
+
+# ---------------------------------------------------------------------------
 # Drei Bremsen gegen die Sperre der Skoda-Cloud
 #
 # Skoda weist zu haeufige Anfragen mit HTTP 429 ab, und wer im gleichen Takt
@@ -3575,152 +3673,111 @@ def vin_waehlen(vins: list[str], nummer_oder_vin, karte: dict | None = None) -> 
     return None
 
 
-async def befehl_ausfuehren(ms, vins: list[str], cfg: dict, b: dict) -> tuple[int, str, dict]:
-    """Rueckgabe: (ok, Meldung, Zusatzfelder).
+BEFEHL_ENTFALLEN = {
+    "zieltemperatur": "Die MySkoda Public API kennt keinen eigenen Befehl fuer die Zieltemperatur; sie wird mit "
+                      "'Klimatisierung ein' (temp) uebergeben.",
+    "scheibe_ein": "Die MySkoda Public API bietet die Scheibenheizung nicht als Befehl an.",
+    "scheibe_aus": "Die MySkoda Public API bietet die Scheibenheizung nicht als Befehl an.",
+    "wecken": "Die MySkoda Public API bietet keinen Weckruf an.",
+}
 
-    ok = 1 angenommen, 0 abgelehnt.
+# Aktion -> (Methode, Pfad unter /api/v1/vehicles/{vin}/, Operation in der Liste 'operations', Satz)
+BEFEHL_WEG = {
+    "klima_start": ("POST", "air-conditioning/start", "startAirConditioning", "Klimatisierung mit %s Grad angefordert."),
+    "klima_stop": ("POST", "air-conditioning/stop", "stopAirConditioning", "Klimatisierung aus angefordert."),
+    "laden_start": ("POST", "charging/start", "startCharging", "Laden starten angefordert."),
+    "laden_stop": ("POST", "charging/stop", "stopCharging", "Laden anhalten angefordert."),
+    "ladegrenze": ("PUT", "charging/limit", "setChargingLimit", "Ladegrenze %s %% angefordert."),
+    "lueftung_start": ("POST", "active-ventilation/start", "startActiveVentilation", "Standlueftung ein angefordert."),
+    "lueftung_stop": ("POST", "active-ventilation/stop", "stopActiveVentilation", "Standlueftung aus angefordert."),
+}
 
-    Wichtig zur Wahrheit dieser Antwort: der Dienst laeuft ohne die
-    Ereignisleitung (MQTT) der Bibliothek, weil die eine Firebase-Anmeldung
-    braucht. Die Bibliothek wartet dann NICHT auf die Bestaetigung des
-    Fahrzeugs. "Angenommen" heisst also: die Skoda-Cloud hat den Auftrag
-    entgegengenommen - ob das Fahrzeug ihn ausfuehrt, zeigt erst der naechste
-    Abruf. Deshalb steht das auch so in der Meldung.
-    """
+
+async def befehl_ausfuehren(api, vins: list[str], cfg: dict, b: dict) -> tuple[int, str, dict]:
+    """Rueckgabe: (ok, Meldung, Zusatzfelder). ok = 1 von Skoda angenommen (HTTP 202), 0 abgelehnt.
+
+    "Angenommen" heisst: die Schnittstelle hat den Auftrag entgegengenommen - ob das Fahrzeug ihn
+    ausfuehrt, zeigt erst der naechste Abruf."""
     aktion = str(b.get("aktion") or "")
-
-    # DIE SPERRE STEHT VOR ALLEM, AUCH VOR 'abruf'. Berichtigt 31.08.2026.
-    #
-    # Bis 0.9.14 stand der abruf-Zweig DAVOR. Drei Stellen, zwei Wahrheiten:
-    # der Miniserver-Endpunkt weist 'abruf' seit 0.9.13 ausdruecklich ab
-    # (webfrontend/html/index.php), der Dienst liess ihn durch - und der
-    # Reiter Test, der ueber sk_befehl_absetzen() einreiht, kam damit an der
-    # Sperre vorbei, waehrend im selben Bild stand: "Die Knoepfe geben
-    # deshalb eine Ablehnung zurueck."
-    #
-    # Es ist der Weg, ueber den laut dem Kommentar zur Bremse in 0.9.12 3600
-    # vollstaendige Cloud-Durchgaenge in der Stunde entstanden sind. Wer den
-    # Haken ausschaltet, will genau das nicht mehr.
     if not cfg.get("steuerung_ein"):
         return (0, "Die Steuerung ist ausgeschaltet. Reiter Einstellungen, "
                    "Haken 'Schreibende Befehle zulassen'.", {})
-
+    if aktion in BEFEHL_ENTFALLEN:
+        return (0, "Befehl '%s' entfaellt seit 0.9.57: %s" % (aktion, BEFEHL_ENTFALLEN[aktion]), {})
     if aktion == "abruf":
         erlaubt, grund = _BREMSE.abruf_erlaubt(cfg)
         if not erlaubt:
             return (0, grund, {})
         return (1, "Sofortabruf eingeplant.", {})
-
+    if aktion not in BEFEHL_WEG:
+        return (0, f"Unbekannte Aktion '{aktion}'.", {})
+    if api is None:
+        return (0, "Es ist kein gueltiger API-Schluessel eingetragen. Reiter Einstellungen.", {})
     if not vins:
-        return (0, "Es ist noch kein Fahrzeug bekannt. Erst einen Abruf abwarten.", {})
-
+        return (0, "Es ist keine VIN eingetragen. Reiter Einstellungen.", {})
     vin = vin_waehlen(vins, b.get("fahrzeug"))
     if vin is None:
-        return (0, f"Fahrzeug '{b.get('fahrzeug')}' gibt es nicht. Bekannt sind {len(vins)} Fahrzeuge.", {})
+        return (0, f"Fahrzeug '{b.get('fahrzeug')}' gibt es nicht. Eingetragen sind {len(vins)} Fahrzeuge.", {})
+    if vin in _VIN_GESPERRT:
+        return (0, _VIN_GESPERRT[vin][1], {"vin": vin})
 
-    # Entprellung und Stundengrenze, EINMAL fuer alle schreibenden Befehle.
-    # Der Schluessel traegt die VIN mit: derselbe Befehl an zwei Fahrzeuge ist
-    # nicht derselbe Befehl.
-    wert_text = f"{b.get('temp', '')}|{b.get('prozent', '')}"
-    erlaubt, grund = _BREMSE.befehl_erlaubt(cfg, f"{aktion}@{vin}", wert_text)
-    if not erlaubt:
-        return (0, grund, {"vin": vin})
-
-    nachsatz = " Die Cloud hat den Auftrag angenommen; ob das Fahrzeug ihn ausfuehrt, zeigt der naechste Abruf."
-
+    koerper = None
+    wert = ""
     if aktion == "klima_start":
         temp = zahl(b.get("temp"), 1)
         if temp is None:
             return (0, "Die Zieltemperatur fehlt oder ist keine Zahl.", {})
         lo, hi = cfg["temp_min"], cfg["temp_max"]
         if temp < lo or temp > hi:
-            # Abweisen, nicht zurechtbiegen: ein still gekappter Sollwert
-            # fuehrt zu einem Fahrzeug, das etwas anderes tut als angezeigt.
             return (0, f"Zieltemperatur {temp} Grad liegt ausserhalb der eingestellten Grenzen "
                        f"({lo} bis {hi} Grad). Grenzen im Reiter Einstellungen anpassen.", {})
-        await ms.start_air_conditioning(vin, float(temp))
-        return (1, f"Klimatisierung mit {temp} Grad angefordert." + nachsatz, {"temp": temp, "vin": vin})
-
-    if aktion == "klima_stop":
-        await ms.stop_air_conditioning(vin)
-        return (1, "Klimatisierung aus angefordert." + nachsatz, {"vin": vin})
-
-    if aktion == "zieltemperatur":
-        temp = zahl(b.get("temp"), 1)
-        if temp is None:
-            return (0, "Die Zieltemperatur fehlt oder ist keine Zahl.", {})
-        lo, hi = cfg["temp_min"], cfg["temp_max"]
-        if temp < lo or temp > hi:
-            return (0, f"Zieltemperatur {temp} Grad liegt ausserhalb der eingestellten Grenzen "
-                       f"({lo} bis {hi} Grad).", {})
-        await ms.set_target_temperature(vin, float(temp))
-        return (1, f"Zieltemperatur {temp} Grad gesetzt." + nachsatz, {"temp": temp, "vin": vin})
-
-    if aktion == "laden_start":
-        await ms.start_charging(vin)
-        return (1, "Laden starten angefordert." + nachsatz, {"vin": vin})
-
-    if aktion == "laden_stop":
-        await ms.stop_charging(vin)
-        return (1, "Laden anhalten angefordert." + nachsatz, {"vin": vin})
-
-    if aktion == "ladegrenze":
+        koerper = {"targetTemperature": {"value": float(temp), "unit": "CELSIUS"}}
+        wert = temp
+    elif aktion == "ladegrenze":
         p = zahl(b.get("prozent"))
         if p is None:
             return (0, "Der Prozentwert fuer die Ladegrenze fehlt oder ist keine Zahl.", {})
-        if p < 50 or p > 100:
-            # 50 bis 100 ist der Bereich, den die MySkoda-App anbietet.
-            return (0, f"{p} % ist keine zulaessige Ladegrenze. Zulaessig sind 50 bis 100 %.", {})
-        await ms.set_charge_limit(vin, int(p))
-        return (1, f"Ladegrenze {p} % gesetzt." + nachsatz, {"prozent": p, "vin": vin})
+        if p < 50 or p > 100 or p % 10:
+            return (0, f"{p} % ist keine zulaessige Ladegrenze. Skoda nimmt 50 bis 100 % in Zehnerschritten an.", {})
+        koerper = {"targetStateOfChargeInPercent": int(p)}
+        wert = p
 
-    if aktion == "scheibe_ein":
-        await ms.start_window_heating(vin)
-        return (1, "Scheibenheizung ein angefordert." + nachsatz, {"vin": vin})
+    methode, teil, operation, satz = BEFEHL_WEG[aktion]
+    ops = (_STAMM.get(vin) or {}).get("operationen")
+    if isinstance(ops, dict) and ops:
+        if operation not in ops:
+            return (0, "Das Fahrzeug bietet '%s' laut Skoda nicht an (Liste 'operations')." % operation, {"vin": vin})
+        if ops[operation].get("spin"):
+            return (0, "'%s' verlangt bei diesem Fahrzeug die S-PIN; das Plugin fuehrt keine S-PIN." % operation,
+                    {"vin": vin})
 
-    if aktion == "scheibe_aus":
-        await ms.stop_window_heating(vin)
-        return (1, "Scheibenheizung aus angefordert." + nachsatz, {"vin": vin})
+    wert_text = f"{b.get('temp', '')}|{b.get('prozent', '')}"
+    erlaubt, grund = _BREMSE.befehl_erlaubt(cfg, f"{aktion}@{vin}", wert_text)
+    if not erlaubt:
+        return (0, grund, {"vin": vin})
+    erlaubt, grund = _KONTINGENT.erlaubt(vin, "befehl")
+    if not erlaubt:
+        return (0, grund, {"vin": vin})
 
-    if aktion == "lueftung_start":
-        await ms.start_ventilation(vin)
-        return (1, "Standlueftung ein angefordert." + nachsatz, {"vin": vin})
-
-    if aktion == "lueftung_stop":
-        await ms.stop_ventilation(vin)
-        return (1, "Standlueftung aus angefordert." + nachsatz, {"vin": vin})
-
-    if aktion == "wecken":
-        # Skoda begrenzt das ausdruecklich; die Bibliothek schreibt "maximum
-        # three times a day". Deshalb steht der Hinweis in der Antwort.
-        await ms.wakeup(vin)
-        return (1, "Weckruf gesendet (Skoda erlaubt hoechstens dreimal am Tag)." + nachsatz,
-                {"vin": vin})
-
-    return (0, f"Unbekannte Aktion '{aktion}'.", {})
+    await im_faden(api.befehl, methode, vin, teil, koerper)
+    zusatz = {"vin": vin}
+    if aktion == "klima_start":
+        zusatz["temp"] = wert
+    elif aktion == "ladegrenze":
+        zusatz["prozent"] = wert
+    nachsatz = " Skoda hat den Auftrag angenommen; ob das Fahrzeug ihn ausfuehrt, zeigt der naechste Abruf."
+    return (1, (satz % wert if "%s" in satz else satz) + nachsatz, zusatz)
 
 
-async def warteschlange(ms, vins: list[str], cfg: dict) -> bool:
-    """Arbeitet alle vorliegenden Befehle ab. True, wenn ein Sofortabruf
-    angefordert wurde."""
+def befehl_fehler_vermerken(err: Exception, vin) -> None:
+    if isinstance(err, ApiFehler):
+        api_sperre_vermerken(err, vin)
+
+
+async def warteschlange(api, vins: list[str], cfg: dict) -> bool:
+    """Arbeitet alle vorliegenden Befehle ab. True, wenn ein Sofortabruf angefordert wurde."""
     ORDNER_BEFEHLE.mkdir(parents=True, exist_ok=True)
     sofort = False
-    # sorted() ueber die Dateinamen ist erst seit 0.9.13 eine Reihenfolge.
-    # Bis dahin hiess die Datei nur nach bin2hex(random_bytes(8)) - reiner
-    # Zufall. Zwei Befehle aus demselben Zyklus liefen mit halber
-    # Wahrscheinlichkeit verkehrt herum: Loxone sendet laden_start, zwei
-    # Sekunden spaeter laden_stop, ausgefuehrt wurde stop und dann start -
-    # das Auto lud. sk_befehl_absetzen() stellt der Kennung jetzt die Zeit
-    # voran (%d.%06d-), damit die Namensfolge die Zeitfolge ist.
-    # EINE HARTE OBERGRENZE. Ergaenzt 31.08.2026.
-    #
-    # Diese Schleife hatte keine, und jeder Durchgang darf bis GRENZE_BEFEHL
-    # dauern. Wer den Ordner - versehentlich oder nicht - mit tausend Dateien
-    # fuellt, haelt den Dienst damit beliebig lange von seinem Abruf ab; die
-    # Warteschlange laeuft im Sekundentakt, der Rest wartet also hoechstens
-    # eine Sekunde. Die Zahl ist eine gewaehlte Schranke, keine Messung: mehr
-    # als zwoelf Befehle auf einmal erzeugt keine Bedienung dieses Plugins -
-    # es hat zwoelf Knoepfe.
     offen = sorted(ORDNER_BEFEHLE.glob("*.json"))
     if len(offen) > GRENZE_BEFEHLE_JE_LAUF:
         melde_gebremst("befehlsstau",
@@ -3733,11 +3790,6 @@ async def warteschlange(ms, vins: list[str], cfg: dict) -> bool:
         try:
             datei.unlink()
         except OSError as err:
-            # NICHT ausfuehren. Bis 0.9.12 wurde ein misslungenes unlink
-            # verschluckt und der Befehl trotzdem abgesetzt - die Datei blieb
-            # liegen, und diese Schleife laeuft im Sekundentakt. Aus einem
-            # 'wecken' (Skoda erlaubt dreimal am Tag) wurde damit ein
-            # Dauerbeschuss bis zum Handeingriff.
             melde_gebremst(f"unlink_{kennung}",
                            f"Befehlsdatei {datei.name} liess sich nicht entfernen ({err}) - "
                            f"der Befehl wird NICHT ausgefuehrt. Rechte auf "
@@ -3746,14 +3798,8 @@ async def warteschlange(ms, vins: list[str], cfg: dict) -> bool:
         if not b:
             antwort_schreiben(kennung, 0, "Befehlsdatei war leer oder unlesbar.")
             continue
-        # Verfall. Ein Befehl, der lange genug liegt, ist kein Auftrag mehr,
-        # sondern eine Ueberraschung: bis 0.9.12 gab es weder eine
-        # Altersgrenze noch ein Aufraeumen, und ein klima_start, das bei
-        # gestopptem Dienst eingereiht wurde, heizte das Auto beim naechsten
-        # Start - auch am Folgetag.
         gueltig = b.get("gueltig_bis")
         if gueltig is None:
-            # Aeltere Datei ohne das Feld: hilfsweise ueber das Alter der Datei.
             gueltig = ganz(b.get("ts"), 0) + VERFALL_BEFEHL
         if time.time() > ganz(gueltig, 0):
             alter = int(time.time() - ganz(b.get("ts"), 0))
@@ -3763,20 +3809,11 @@ async def warteschlange(ms, vins: list[str], cfg: dict) -> bool:
             _LOG.info("Befehl %s (%s) verfallen, Alter %s s.", kennung, b.get("aktion"), alter)
             continue
         try:
-            # Mit Grenze: diese Schleife laeuft im Sekundentakt zwischen zwei
-            # Abrufen. Ein haengender Befehl wuerde nicht nur sich selbst
-            # aufhalten, sondern den ganzen Dienst - auch den naechsten Abruf.
             ok, meldung, zusatz = await asyncio.wait_for(
-                befehl_ausfuehren(ms, vins, cfg, b), timeout=GRENZE_BEFEHL)
-        except Exception as err:  # noqa: BLE001 - jeder Fehler gehoert gemeldet, nicht verschluckt
-            # Auch hier vormerken: bis 0.9.12 meldete ein 401 auf einen
-            # Schreibbefehl nur den Fehlschlag, ohne je eine Neuanmeldung
-            # auszuloesen. Schreibbefehle scheiterten damit bis zum naechsten
-            # Zufallstreffer der Stammdatenabfrage.
-            anmeldung_vormerken(err, "befehl")
+                befehl_ausfuehren(api, vins, cfg, b), timeout=GRENZE_BEFEHL + 5)
+        except Exception as err:  # noqa: BLE001
+            befehl_fehler_vermerken(err, vin_waehlen(vins, b.get("fahrzeug")) if vins else None)
             ok, meldung, zusatz = 0, fehlertext(err), {}
-        # Gebucht wird genau hier: nach dem Absetzen, nur bei Erfolg, und nur
-        # fuer die schreibenden Befehle - 'abruf' hat seine eigene Bremse.
         if ok == 1 and zusatz.get("vin"):
             _BREMSE.befehl_buchen(f"{b.get('aktion')}@{zusatz['vin']}",
                                   f"{b.get('temp', '')}|{b.get('prozent', '')}")
@@ -3788,151 +3825,85 @@ async def warteschlange(ms, vins: list[str], cfg: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Abruf eines Fahrzeugs
-#
-# Jeder Endpunkt einzeln abgesichert: faellt einer aus, bleiben die uebrigen
-# Werte gueltig. Was ausgefallen ist, steht in "ausfaelle" - schweigend eine
-# leere Antwort zu liefern waere schlimmer als ein benannter Fehler.
+# Abruf eines Fahrzeugs: EINE Anfrage GET /api/v1/vehicles/{vin}. Teile, die
+# Skoda nicht liefern konnte, stehen in 'errors' und kommen nach 'ausfaelle';
+# ihre Felder bleiben unbekannt.
 # ---------------------------------------------------------------------------
-async def endpunkt(ausfaelle: dict, name: str, koro, grenze: int = GRENZE_ABRUF):
-    try:
-        ergebnis = await asyncio.wait_for(koro, timeout=grenze)
-    except Exception as err:  # noqa: BLE001
-        ausfaelle[name] = fehlertext(err)
-        if ist_abweisung_403(err):
-            ausfaelle[name] = ("Die Skoda-Cloud hat diesen Abruf abgewiesen (HTTP 403). Antworten andere Abrufe "
-                               "desselben Laufs, ist das kein Anmeldefehler, und die Anmeldung bleibt: meist fehlt die "
-                               "Berechtigung fuer diese Funktion, etwa ein abgelaufener Dienst im Skoda-Konto.")
-        anmeldung_vormerken(err, name)
-        if not ist_abweisung_403(err):  # 403: Eintritt und Ende ueber abweisung_403_melden() (0.9.51)
-            melde_gebremst(f"ep_{name}", f"Abruf '{name}' fehlgeschlagen: {ausfaelle[name]}", 900)
-        return None
-    antwort_vermerken()  # ein Fahrzeug-Endpunkt hat geantwortet
-    return ergebnis
+_STAMM: dict = {}
+_SCHLUESSEL_GESPERRT: dict = {}
+_VIN_GESPERRT: dict = {}
+TEIL_ALS = {"charging": "laden", "airConditioning": "klima", "parkingPosition": "position",
+            "status": "status", "fuelStatus": "reichweite", "odometer": "kilometerstand"}
 
 
-def kann(stamm: dict, kennung: str) -> bool:
-    """Beherrscht das Fahrzeug diese Funktion?
+def api_sperre_vermerken(err: ApiFehler, vin=None) -> None:
+    """401: kein Abruf mehr mit diesem Schluessel; 403 api-key-not-authorized: nicht mehr fuer diese VIN."""
+    z = zugang()
+    kennung = schluessel_kennung(z["api_schluessel"])
+    if err.status == 401:
+        if _SCHLUESSEL_GESPERRT.get("kennung") != kennung:
+            _LOG.error("%s", api_fehlertext(err))
+        _SCHLUESSEL_GESPERRT.update({"kennung": kennung, "text": api_fehlertext(err), "art": err.art or "401"})
+    elif err.status == 403 and err.art == "api-key-not-authorized" and vin:
+        if _VIN_GESPERRT.get(vin, ("", ""))[0] != kennung:
+            _LOG.error("%s: %s", vin_kurz(vin), api_fehlertext(err))
+        _VIN_GESPERRT[vin] = (kennung, api_fehlertext(err))
 
-    Ist die Faehigkeitsliste (noch) nicht bekannt, wird True zurueckgegeben -
-    dann wird der Abruf versucht und ein Fehlschlag benannt. Andersherum
-    (stillschweigend nichts abrufen) waere ein leeres Ergebnis ohne Grund.
-    """
-    liste = stamm.get("faehigkeiten")
-    if not liste:
-        return True
-    return kennung in liste
+
+def sperren_pruefen(kennung: str) -> None:
+    """Ein neu eingetragener Schluessel hebt die Sperren auf."""
+    if _SCHLUESSEL_GESPERRT and _SCHLUESSEL_GESPERRT.get("kennung") != kennung:
+        _LOG.info("Ein anderer API-Schluessel ist eingetragen - der Dienst fragt wieder ab.")
+        _SCHLUESSEL_GESPERRT.clear()
+    for vin in [v for v, (k, _t) in _VIN_GESPERRT.items() if k != kennung]:
+        _VIN_GESPERRT.pop(vin, None)
 
 
-async def fahrzeug_abrufen(ms, vin: str, stamm: dict, cfg: dict, zyklus: int) -> dict:
-    ausfaelle: dict[str, str] = {}
+async def fahrzeug_abrufen(api, vin: str, cfg: dict) -> dict:
+    antwort = await asyncio.wait_for(im_faden(api.fahrzeug, vin), timeout=GRENZE_ABRUF + 5)
+    v = antwort.get("vehicle") or {}
     d: dict = {"vin": vin}
-    # Welche Endpunkte haben IN DIESEM ABRUF geantwortet? Nur deren fehlende
-    # Felder gelten als "ohne Aussage" (M1/M2) - ein ausgefallener Endpunkt
-    # laesst seine Felder wie bisher stehen (Nr. 8).
+    ausfaelle: dict[str, str] = {}
+    for e in antwort.get("errors") or []:
+        if isinstance(e, dict) and e.get("type"):
+            ausfaelle[kurztext(e.get("type"), 60)] = kurztext(e.get("description") or e.get("type"))
     geliefert: list[str] = []
+    d.update(abbild_info(v))
+    if isinstance(v.get("fuelStatus"), dict):
+        geliefert.append("reichweite")
+        d.update(abbild_reichweite(v["fuelStatus"]))
+    if isinstance(v.get("status"), dict):
+        geliefert.append("status")
+        d.update(abbild_status(v["status"]))
+    if isinstance(v.get("charging"), dict):
+        geliefert.append("laden")
+        d.update({k: w for k, w in abbild_laden(v["charging"]).items() if w is not None and w != ""})
+    if isinstance(v.get("airConditioning"), dict):
+        geliefert.append("klima")
+        d.update(abbild_klima(v["airConditioning"]))
+    if isinstance(v.get("parkingPosition"), dict):
+        geliefert.append("position")
+        d.update(abbild_position(v["parkingPosition"]))
+    if isinstance(v.get("odometer"), dict):
+        d["kilometerstand"] = zahl(feld(v, "odometer", "mileageInKm"))
+    for teil, schluessel in (("auxiliaryHeating", "standheizung_zustand"), ("activeVentilation", "lueftung_zustand")):
+        if isinstance(v.get(teil), dict):
+            d[schluessel] = text(feld(v, teil, "state"))
+    if isinstance(v.get("operations"), list):
+        _STAMM.setdefault(vin, {})["operationen"] = abbild_operationen(v["operations"])
+        d["operationen"] = sorted(_STAMM[vin]["operationen"])
 
-    if zyklus % cfg["takt_stamm"] == 0 or not stamm:
-        info = await endpunkt(ausfaelle, "info", ms.get_info(vin))
-        if info is not None:
-            stamm.update(abbild_info(info))
-            try:
-                stamm["faehigkeiten"] = [text(c.id) for c in info.capabilities.capabilities]
-            except AttributeError:
-                stamm["faehigkeiten"] = []
-    d.update(stamm)
-
-    dr = await endpunkt(ausfaelle, "reichweite", ms.get_driving_range(vin))
-    if dr is not None:
-        d.update(abbild_reichweite(dr))
-
-    st = await endpunkt(ausfaelle, "status", ms.get_status(vin))
-    if st is not None:
-        d.update(abbild_status(st))
-
-    if kann(stamm, "CHARGING") or kann(stamm, "CHARGING_MEB") or kann(stamm, "CHARGING_MQB"):
-        ch = await endpunkt(ausfaelle, "laden", ms.get_charging(vin))
-        if ch is not None:
-            geliefert.append("laden")
-            laden = abbild_laden(ch)
-            meter = hole(ch, "status", "battery", "remaining_cruising_range_in_meters")
-            laden["reichweite_batterie_km"] = None if meter is None else zahl(int(meter) / 1000)
-            # NUR gefuellte Felder uebernehmen. Behoben 31.08.2026:
-            # abbild_laden() liefert den Schluessel "soc" IMMER, notfalls mit
-            # None. Fehlt der Batteriezweig einer sonst gelungenen Ladeantwort,
-            # loeschte d.update(laden) damit einen gueltigen Ladezustand aus
-            # abbild_reichweite() - gemessen: soc fiel von 62 auf None. In
-            # Loxone wurde daraus ein Strich, im Verlauf eine Luecke.
-            # Dieselbe Form benutzen die beiden Zeilen fuer inspektion/
-            # oelservice weiter unten schon.
-            d.update({k: v for k, v in laden.items() if v is not None})
-
-    if kann(stamm, "AIR_CONDITIONING"):
-        ac = await endpunkt(ausfaelle, "klima", ms.get_air_conditioning(vin))
-        if ac is not None:
-            geliefert.append("klima")
-            d.update(abbild_klima(ac))
-
-    if kann(stamm, "PARKING_POSITION"):
-        po = await endpunkt(ausfaelle, "position", ms.get_positions(vin))
-        if po is not None:
-            geliefert.append("position")
-            d.update(abbild_position(po))
-
-    if kann(stamm, "VEHICLE_HEALTH_WARNINGS") or kann(stamm, "WARNING_LIGHTS"):
-        he = await endpunkt(ausfaelle, "gesundheit", ms.get_health(vin))
-        if he is not None:
-            geliefert.append("gesundheit")
-            d.update(abbild_gesundheit(he))
-
-    if zyklus % cfg["takt_wartung"] == 0:
-        ma = await endpunkt(ausfaelle, "wartung", ms.get_maintenance(vin))
-        if ma is not None:
-            d.update(abbild_wartung(ma))
-            stamm.update(abbild_wartung(ma))
-        else:
-            d.update({k: v for k, v in stamm.items() if k.startswith(("inspektion", "oelservice"))})
-    else:
-        d.update({k: v for k, v in stamm.items() if k.startswith(("inspektion", "oelservice"))})
-
-    vs = await endpunkt(ausfaelle, "verbindung", ms.get_connection_status(vin))
-    if vs is not None:
-        d.update(abbild_verbindung(vs))
-
-    # Steht das Auto zu Hause? Die Position wird ohnehin abgerufen; die
-    # Entfernung selbst auszurechnen ist der Schritt, den sonst jeder in
-    # Loxone von Hand nachbauen muss - und dort ist die Kugelrechnung
-    # muehsam. Ohne eingetragene Heimkoordinaten bleiben beide Felder None
-    # und damit am Endpunkt ein Strich; es wird nichts behauptet.
     d["heim_entfernung_m"] = entfernung_m(
         d.get("breite"), d.get("laenge"), cfg.get("heim_breite"), cfg.get("heim_laenge"))
     d["zuhause"] = (None if d["heim_entfernung_m"] is None
                     else (1 if d["heim_entfernung_m"] <= ganz(cfg.get("heim_radius"), 150) else 0))
-
-    # Der Kilometerstand kommt aus dem Gesundheitsabruf. Beherrscht das
-    # Fahrzeug den nicht - dann greift kann() weiter oben - oder faellt er aus,
-    # stand bis 0.9.12 im Wartungs-Endpunkt und im MQTT-Thema ein Strich,
-    # obwohl der Wert vorlag: der Wartungsabruf liefert ihn als
-    # 'kilometerstand_wartung' mit, und das Feld wurde NIRGENDS gelesen.
-    if d.get("kilometerstand") is None and d.get("kilometerstand_wartung") is not None:
-        d["kilometerstand"] = d["kilometerstand_wartung"]
-
+    lg = _KONTINGENT.lage(vin)
+    d["kontingent"] = lg["rest"]
     d["ausfaelle"] = ausfaelle
     d["geliefert"] = geliefert
-    # Bis 0.9.12 stand hier eine absolute Schwelle: 'drei oder mehr Ausfaelle
-    # heisst nicht ok'. Sie zaehlte, ohne zu wiegen. Ein Fahrzeug, das drei
-    # Endpunkte dauerhaft mit 404 beantwortet, weil es sie nicht beherrscht,
-    # machte damit das ganze Plugin unbrauchbar: ok=0 haelt den Zeitstempel an
-    # (ALTER waechst unbegrenzt), unterdrueckt den Verlauf und schickt ueber
-    # MQTT nur noch ok=0 - obwohl Ladezustand, Reichweite und Verriegelung
-    # sauber ankamen.
-    #
-    # Massgeblich sind die beiden Endpunkte, die die Werte tragen, an denen
-    # Loxone haengt, und die als einzige IMMER versucht werden (kann() schuetzt
-    # sie nicht): 'reichweite' und 'status'. Fallen beide aus, ist nichts da,
-    # was der Rede wert waere. Faellt nur einer aus, bleibt der andere gueltig.
-    kern = [n for n in ("reichweite", "status") if n in ausfaelle]
-    d["ok"] = 0 if len(kern) == 2 else 1
+    d["ok"] = 1 if ("status" in geliefert or "reichweite" in geliefert or "laden" in geliefert) else 0
+    if not d["ok"]:
+        ausfaelle.setdefault("antwort", "Die Antwort traegt weder Status noch Reichweite noch Laden.")
     d["ausfaelle_n"] = len(ausfaelle)
     return d
 
@@ -3943,11 +3914,9 @@ async def fahrzeug_abrufen(ms, vin: str, stamm: dict, cfg: dict, zyklus: int) ->
 MQTT_FELDER = (
     "soc", "reichweite_km", "tank_prozent", "kilometerstand", "verriegelt",
     "tueren_offen", "fenster_offen", "licht_an", "kofferraum_offen",
-    "motorhaube_offen", "klima_an", "zieltemperatur", "aussentemperatur",
+    "motorhaube_offen", "klima_an", "zieltemperatur",
     "scheibe_vorn", "scheibe_hinten", "laedt", "ladeleistung_kw", "restzeit_min",
-    "ladegrenze", "kabel_verbunden", "breite", "laenge", "warnleuchten",
-    "inspektion_tage", "inspektion_km", "oelservice_tage", "oelservice_km",
-    "erreichbar", "in_bewegung", "zuendung_an",
+    "ladegrenze", "kabel_verbunden", "breite", "laenge", "in_bewegung",
     # Ergaenzt 0.9.13. Beide gibt der Lade-Endpunkt aus (TEMPO, REICHWBAT);
     # ueber MQTT waren sie bis dahin nicht zu bekommen - wer den MQTT-Weg
     # statt des Endpunkts nutzt, bekam sie also gar nicht.
@@ -3961,14 +3930,22 @@ MQTT_FELDER = (
     # Nachtrag 4 (29.10.2026): Restminuten bis die Klimatisierung die Zieltemperatur erreicht
     # (aus ziel_erreicht_um; -1 ohne Aussage, 0 nach dem Ende). Nicht im Abbild.
     "klima_restzeit_min",
+    "kontingent",
 )
 
 # Textthemen. Sie stehen getrennt, weil eine LEERE Nutzlast mit 'retain' ein
 # behaltenes Thema loescht - ein leerer Text wird deshalb gar nicht gesendet.
 MQTT_TEXTFELDER = (
-    "modell", "kennzeichen", "ladezustand", "klima_zustand", "adresse",
-    "warnleuchten_text",
+    "kennzeichen", "ladezustand", "klima_zustand", "adresse",
 )
+
+# Seit 0.9.57 ohne Quelle (die MySkoda Public API liefert sie nicht). Sie bleiben eigene Themen fuer das
+# Abraeumen; die behaltenen gehen einmal je Dienststart als "-" hinaus.
+MQTT_ENTFALLEN = (
+    "modell", "aussentemperatur", "warnleuchten", "warnleuchten_text", "inspektion_tage", "inspektion_km",
+    "oelservice_tage", "oelservice_km", "erreichbar", "zuendung_an",
+)
+_ENTFALLEN_GERAEUMT: dict = {}
 
 
 # Die Signalthemen JE FAHRZEUG (M3, Durchgang 01.10.2026; Nr. 26, Nr. 4):
@@ -3976,7 +3953,7 @@ MQTT_TEXTFELDER = (
 # fahrzeugN/ts (Zeitstempel seines letzten Erfolgs). Beide fluechtig - "ok" und
 # "ts" stehen in MQTT_OHNE_RETAIN - und beide in JEDEM Durchgang. Damit ist der
 # MQTT-Weg dem Endpunkt gleichwertig, der OK und ALTER je Fahrzeug fuehrt. Neue
-# Namen, keine umgedeutete alte (CLAUDE.md, Abschnitt 4).
+# Namen, keine umgedeutete alte (Hausregeln, Abschnitt 4).
 MQTT_SIGNALFELDER = (
     "ok", "ts",
 )
@@ -3988,7 +3965,6 @@ MQTT_SIGNALFELDER = (
 # auf "ENGINE", zuhause bei einer Position ohne Fahrzeugeintrag auf 1
 # (skoda_agenten/mqtt/_agent/messung_1.txt, W2 und Z2).
 OHNE_AUSSAGE = {
-    "warnleuchten_text": "gesundheit",
     "ladezustand": "laden",
     "klima_zustand": "klima",
     "adresse": "position",
@@ -4022,7 +3998,7 @@ _MQTT_VOLL = {"ts": 0.0}
 MQTT_FEHLWERT = {"aussentemperatur": -999}
 MQTT_MESSWERT_ENDPUNKT = {
     "ladeleistung_kw": "laden", "ladetempo_kmh": "laden", "restzeit_min": "laden",
-    "aussentemperatur": "klima", "klima_restzeit_min": "klima",
+    "klima_restzeit_min": "klima",
 }
 # Aussagen des Dienstes - die Regel laesst sie in Ruhe. vorklima traegt -1 schon als "gescheitert".
 MQTT_OHNE_FEHLWERT = ("ok", "ts", "vorklima")
@@ -4122,6 +4098,19 @@ def mqtt_entfernt_paare(entfernt) -> dict:
     p = {}
     for nr in entfernt or []:
         for feld in MQTT_FELDER + MQTT_TEXTFELDER:
+            if not mqtt_ohne_retain(feld):
+                p[f"fahrzeug{nr}/{feld}"] = "-"
+    return p
+
+
+def mqtt_entfallen_paare(nummern, praefix: str) -> dict:
+    """Die behaltenen Themen ohne Quelle (MQTT_ENTFALLEN) einmal je Dienststart und Fahrzeug auf "-"."""
+    p = {}
+    for nr in nummern or []:
+        if _ENTFALLEN_GERAEUMT.get(praefix + "/" + str(nr)):
+            continue
+        _ENTFALLEN_GERAEUMT[praefix + "/" + str(nr)] = 1
+        for feld in MQTT_ENTFALLEN:
             if not mqtt_ohne_retain(feld):
                 p[f"fahrzeug{nr}/{feld}"] = "-"
     return p
@@ -4274,7 +4263,7 @@ def lebenszeichen_senden(paare: dict, praefix: str, retain: int) -> tuple[int, i
 
 def abbild_schreiben(stand: dict, cfg: dict, ok: int, fehler: str = "",
                      fehler_folge: int = 0, zaehler: int = 0, empfehlung=None,
-                     entfernt=None) -> dict:
+                     entfernt=None, schluessel_ablauf=None) -> dict:
     """Schreibt den Zwischenspeicher.
 
     Wichtig: bei einem fehlgeschlagenen Abruf bleiben die zuletzt gueltigen
@@ -4297,6 +4286,7 @@ def abbild_schreiben(stand: dict, cfg: dict, ok: int, fehler: str = "",
         "letzter_versuch": int(time.time()),
         "anzahl_fahrzeuge": len(fahrzeuge),
         "fahrzeuge": fahrzeuge,
+        "schluessel_ablauf": int(schluessel_ablauf or 0),
     }
     if stand.get("ts"):
         lox["ts"] = int(stand["ts"])
@@ -4348,6 +4338,11 @@ def abbild_schreiben(stand: dict, cfg: dict, ok: int, fehler: str = "",
     }
     if empfehlung is not None:
         lebenszeichen["empfehlung"] = empfehlung
+    if schluessel_ablauf:
+        lebenszeichen["status/schluessel_ablauf"] = int(schluessel_ablauf)
+        lebenszeichen["status/schluessel_tage"] = schluessel_tage(schluessel_ablauf)
+    if cfg.get("mqtt_ein"):
+        lebenszeichen.update(mqtt_entfallen_paare(sorted(fahrzeuge), praefix))
     if not ok:
         _RESTMIN["quelle"] = {}     # Nachtrag 4: bei einer Stoerung nichts nachfuehren
         # Bei einer Stoerung nur das Lebenszeichen senden. Die alten Messwerte
@@ -4483,7 +4478,7 @@ ANSAGE_SPERRE_S = 3600     # nur noch SignalBot: je Ereignis und Fahrzeug einmal
 ANSAGE_FRIST_S = 25        # Bruecke: PHP-Start plus Sprechfrist 20 s (sk_ansage_k(); Modul 1.2.1: in jedem Weg, B1)
 ANSAGE_FOLGE = 2           # offen, licht: so viele Abrufe in Folge
 ANSAGE_AUSFALL_FOLGE = 3   # dieselbe Grenze wie die Bremse nach Fehlversuchen
-ANSAGE_LADEN_STOERUNG = ("ERROR", "CHARGING_INTERRUPTED")
+ANSAGE_LADEN_STOERUNG = ("ERROR", "CHARGING_INTERRUPTED", "CHARGING_ERROR")
 _ANSAGE_STAND: dict = {}   # je Fahrzeugnummer der zuletzt gesehene Stand - nur im Speicher
 _ANSAGE_DIENST = {"ok_gesehen": False, "fehler_folge": 0}
 
@@ -4692,69 +4687,55 @@ def zustand_schreiben(**felder) -> None:
 # er, wird der normale Weg gegangen UND das gemeldet, damit aus dem Ersatzweg
 # nicht unbemerkt der Normalfall wird.
 # ---------------------------------------------------------------------------
-def sitzung_lesen() -> str:
-    d = json_lesen(DATEI_MARKE)
-    return str(d.get("refresh_token") or "")
+VIN_MUSTER = r"[A-HJ-NPR-Z0-9]{17}"
 
 
-def sitzung_schreiben(token: str) -> None:
-    json_schreiben(DATEI_MARKE, {"refresh_token": token, "ts": int(time.time())}, rechte=0o600)
+def vins_aus_text(wert):
+    """'VIN1, VIN2' -> Liste; None, wenn unzulaessig (nicht zurechtgebogen). Leer -> []."""
+    s = str(wert if wert is not None else "").strip()
+    if s == "":
+        return []
+    teile = [t.strip() for t in s.split(",")]
+    if len(teile) > 9 or any(not re.fullmatch(VIN_MUSTER, t) for t in teile) or len(set(teile)) != len(teile):
+        return None
+    return teile
 
 
-def sitzung_loeschen() -> None:
-    try:
-        DATEI_MARKE.unlink()
-    except OSError:
-        pass
+def fahrzeug_vins(cfg: dict) -> tuple:
+    """(Liste, Herkunft): 'einstellung', 'zuordnung' (bisherige vin_nummern, Fassung bis 0.9.56), 'abgewiesen'
+    oder 'keine'."""
+    v = vins_aus_text(cfg.get("vins"))
+    if v is None:
+        return ([], "abgewiesen")
+    if v:
+        return (v, "einstellung")
+    karte = json_lesen(DATEI_ZUSTAND).get("vin_nummern")
+    if isinstance(karte, dict):
+        alt = [str(k).upper() for k in sorted(karte, key=lambda k: (ganz(karte[k], 99), str(k)))
+               if re.fullmatch(VIN_MUSTER, str(k).upper())]
+        if alt:
+            return (alt, "zuordnung")
+    return ([], "keine")
 
 
-async def anmelden(ms, z: dict, cfg: dict) -> str:
-    """Meldet an und gibt zurueck, welcher Weg gegangen wurde."""
-    if cfg.get("sitzung_merken"):
-        token = sitzung_lesen()
-        if token:
-            try:
-                await asyncio.wait_for(ms.connect(refresh_token=token),
-                                       timeout=GRENZE_ANMELDUNG)
-            except Exception as err:  # noqa: BLE001
-                _LOG.info("Gemerkte Sitzung nicht mehr gueltig (%s) - Anmeldung mit "
-                          "Benutzername und Passwort.", fehlertext(err))
-                sitzung_loeschen()
-            else:
-                # Den Schluessel ZURUECKSCHREIBEN, nicht nur benutzen.
-                #
-                # Bis 0.9.12 wurde sitzung_schreiben() ausschliesslich im Weg
-                # ueber Benutzername und Passwort gerufen. Vergibt Skoda
-                # einmalige Refresh-Token - UNGEMESSEN, hier gibt es kein
-                # Konto -, taugte die gemerkte Sitzung dann nur fuer genau
-                # einen Neustart, und der Dienst fiel danach immer auf das
-                # Passwort zurueck. Womit die Drosselung, gegen die die
-                # Funktion gebaut wurde, wieder greift.
-                #
-                # Der Rueckschreibversuch kostet einen Abruf und schadet auch
-                # dann nicht, wenn der Token derselbe geblieben ist.
-                try:
-                    neuer = await asyncio.wait_for(ms.get_refresh_token(),
-                                                   timeout=GRENZE_ABRUF)
-                    if neuer and neuer != token:
-                        sitzung_schreiben(neuer)
-                        _LOG.info("Der Sitzungsschluessel wurde erneuert und gesichert.")
-                except Exception as err:  # noqa: BLE001
-                    _LOG.info("Sitzungsschluessel nicht erneuerbar: %s", fehlertext(err))
-                return "gemerkte Sitzung"
-    await asyncio.wait_for(ms.connect(email=z["email"], password=z["passwort"]),
-                           timeout=GRENZE_ANMELDUNG)
-    if cfg.get("sitzung_merken"):
-        try:
-            sitzung_schreiben(await asyncio.wait_for(ms.get_refresh_token(), timeout=GRENZE_ABRUF))
-        except Exception as err:  # noqa: BLE001
-            _LOG.info("Sitzung liess sich nicht merken: %s", fehlertext(err))
-    return "Benutzername und Passwort"
+def abruf_hindernis(z: dict, vins: list, herkunft: str) -> str:
+    """Warum nicht abgefragt werden darf - oder ''. Der Schutz faellt geschlossen aus."""
+    if not z["api_schluessel"]:
+        if z["email"] or z["passwort"]:
+            return ("Skoda hat die Anmeldung mit Benutzername und Passwort abgeschaltet. In der MySkoda-App "
+                    "einen API-Schluessel anlegen und im Reiter Einstellungen eintragen; Benutzername und "
+                    "Passwort werden nicht mehr benutzt.")
+        return "Es ist kein API-Schluessel eingetragen. Reiter Einstellungen der Plugin-Oberflaeche oeffnen."
+    if herkunft == "abgewiesen":
+        return ("Die eingetragene VIN-Liste ist unzulaessig (je VIN 17 Zeichen, A-Z ohne I, O, Q und 0-9, "
+                "mit Komma getrennt, hoechstens neun). Reiter Einstellungen.")
+    if not vins:
+        return "Es ist keine VIN eingetragen. Die MySkoda Public API nennt die Fahrzeuge nicht; Reiter Einstellungen."
+    if _SCHLUESSEL_GESPERRT:
+        return _SCHLUESSEL_GESPERRT["text"]
+    return ""
 
 
-# ---------------------------------------------------------------------------
-# Dienst
-# ---------------------------------------------------------------------------
 def signal_behandeln(*_):
     global _LAUF
     _LAUF = False
@@ -4762,425 +4743,211 @@ def signal_behandeln(*_):
 
 
 async def dienst(einmal: bool = False) -> int:
-    from aiohttp import ClientSession, ClientTimeout
-    from myskoda import MySkoda
-
     cfg = config()
-    z = zugang()
-
-    # Kam das Beendigungssignal schon waehrend des Ladens, wird nicht erst
-    # "Dienst startet" gemeldet - SEIT 0.9.21. Das Laden dauert auf dem Pi kalt
-    # 6 bis 12 Sekunden; ein "Dienst anhalten" in dieser Zeit ergab bis dahin
-    # ein Protokoll, in dem "startet" NACH "haelt an" stand.
     if not _LAUF:
         _LOG.info("Beendigungssignal schon beim Laden erhalten - Dienst startet nicht.")
         return 0
-    # Fuer bin/dienst.sh: die Bibliotheken sind geladen. Scheitert das
-    # Schreiben, meldet dienst.sh "noch beim Laden" - kein Grund zum Abbruch.
     if not einmal:
         try:
             DATEI_BEREIT.write_text(str(os.getpid()), encoding="utf-8")
         except OSError as err:
             _LOG.warning("Startmerker %s liess sich nicht anlegen: %s", DATEI_BEREIT, err)
 
-    _LOG.info("Dienst startet (Takt %s s, Steuerung %s).",
+    _LOG.info("Dienst startet (Takt %s s, Steuerung %s, MySkoda Public API).",
               cfg["intervall"], "ein" if cfg.get("steuerung_ein") else "aus")
+    alte_sitzung_entfernen()
+    roh_takt = json_lesen(DATEI_CONFIG).get("intervall")
+    if isinstance(roh_takt, (int, float)) and not isinstance(roh_takt, bool) and 0 < roh_takt < 300:
+        _LOG.warning("Gespeichert ist ein Abruftakt von %s s. Seit 0.9.57 sind wegen des Kontingents (20 Anfragen je "
+                     "Stunde und VIN) mindestens 300 s noetig; bis ein zulaessiger Takt gespeichert ist, gelten 300 s.",
+                     roh_takt)
 
-    # Wartezeiten nach einer abgewiesenen Anmeldung, in Sekunden.
-    #
-    # WARUM DAS HIER STEHT UND NICHT IM WAECHTER: Bis 0.9.12 gab dienst() nach
-    # einer gescheiterten Anmeldung 1 zurueck und der Prozess endete. Der
-    # Sollmerker blieb liegen, cron.01min holte den Dienst binnen 60 Sekunden
-    # zurueck, und der versuchte sofort wieder Benutzername und Passwort:
-    # 1440 abgewiesene Anmeldeversuche am Tag, mit demselben falschen Passwort.
-    # Die vorhandene Bremse "fehler_folge" half nicht - sie lebt nur innerhalb
-    # eines Prozesses und stand nach jedem Neustart wieder auf 0.
-    #
-    # Der Dienst BLEIBT jetzt am Leben und wartet ansteigend. Damit sieht der
-    # Waechter einen laufenden Prozess und startet nichts nach, die Oberflaeche
-    # zeigt den Grund, und die Wartezeit ueberlebt, weil der Prozess sie
-    # ueberlebt.
-    ANMELDEWARTEN = (60, 300, 900, 1800, 3600)
+    stand: dict = stand_vorbelegen()
+    g41 = vorklima_merker_lesen()
+    lk = json_lesen(DATEI_LADEKOSTEN)
+    _G41["ladung"] = {str(k): v for k, v in lk.items() if isinstance(v, dict)}
+    ladung_mitschrift_holen(time.time())
+    zyklus = 0
+    fehler_folge = 0
+    ok = 0
+    api = None
+    vins: list = []
+    herkunft_gemeldet = ""
 
-    _uhr_spur = uhrabgleich.uhr_aiohttp_spur(str(PDATA))  # Uhrmodul (Frage 95), nur lesend
-    async with ClientSession(timeout=ClientTimeout(total=GRENZE_SITZUNG, connect=15),
-                             trace_configs=[_uhr_spur] if _uhr_spur is not None else None) as sitzung:
-        # mqtt_enabled=False mit Absicht: die Ereignisleitung der Bibliothek
-        # laeuft ueber Firebase Cloud Messaging und meldet dazu ein Geraet beim
-        # Anbieter an. Fuer einen Dienst, der ohnehin im Takt abruft, ist das
-        # unnoetig. Folge: Schreibbefehle warten nicht auf die Bestaetigung des
-        # Fahrzeugs - das steht so in jeder Antwort.
-        ms = MySkoda(sitzung, mqtt_enabled=False)
-
-        async def anmelden_mit_geduld() -> bool:
-            """Meldet an und wartet nach einem Fehlschlag ansteigend.
-
-            Rueckgabe: True, wenn angemeldet. False nur, wenn der Dienst
-            waehrend des Wartens beendet werden soll oder --einmal laeuft.
-            """
-            versuch = 0
-            while _LAUF:
-                # DER ZUGANG WIRD VOR JEDEM VERSUCH NEU GELESEN. Behoben
-                # 31.08.2026. Bis 0.9.14 stand "z = zugang()" ein einziges
-                # Mal vor der Schleife, und diese Funktion arbeitete mit der
-                # geschlossenen Kopie weiter. Zusammen mit der ansteigenden
-                # Wartezeit bis 3600 s hiess das: wer nach "Anmeldung
-                # abgewiesen" das Passwort in der Oberflaeche berichtigte,
-                # aenderte nichts - der Dienst klopfte bis zum naechsten
-                # Neustart mit dem alten an. Die Konfiguration daneben wurde
-                # laengst in jedem Takt neu gelesen, ausdruecklich damit
-                # Aenderungen ohne Neustart ankommen; die Zugangsdaten sind
-                # der Fall, in dem das am dringendsten gebraucht wird.
-                z = zugang()
-                if not z["email"] or not z["passwort"]:
-                    # KEIN Abbruch mehr. Bis 0.9.14 gab dienst() hier 1
-                    # zurueck, der Prozess endete, der Sollmerker blieb
-                    # liegen - und cron.01min startete ihn binnen 60 Sekunden
-                    # in denselben Abbruch: 1440 Starts am Tag, jeder mit
-                    # einer Zeile im Protokoll. Das ist genau die Schleife,
-                    # die der Kommentar oben fuer die ABGEWIESENE Anmeldung
-                    # als behoben beschreibt; der FEHLENDE Zugang war
-                    # uebersehen worden.
-                    zustand_schreiben(ok=0, fehler="Zugangsdaten fehlen.")
-                    melde_gebremst("zugang_fehlt",
-                                   "Zugangsdaten fehlen. Reiter Einstellungen der "
-                                   "Plugin-Oberflaeche oeffnen.", 3600)
-                    if einmal:
-                        return False
-                    warten = ANMELDEWARTEN[min(versuch, len(ANMELDEWARTEN) - 1)]
-                    versuch += 1
-                    for _ in range(warten):
-                        if not _LAUF:
-                            return False
-                        await asyncio.sleep(1)
-                    continue
-                try:
-                    weg = await anmelden(ms, z, cfg)
-                except Exception as err:  # noqa: BLE001
-                    meldung = fehlertext(err)
-                    zustand_schreiben(ok=0, fehler=meldung)
-                    if einmal:
-                        _LOG.error("Anmeldung fehlgeschlagen: %s", meldung)
-                        return False
-                    warten = ANMELDEWARTEN[min(versuch, len(ANMELDEWARTEN) - 1)]
-                    versuch += 1
-                    _LOG.error("Anmeldung fehlgeschlagen (%d. Versuch): %s "
-                               "Naechster Versuch in %d s.", versuch, meldung, warten)
-                    rest = warten
-                    while rest > 0 and _LAUF:
-                        await asyncio.sleep(1)
-                        rest -= 1
-                    continue
-                _LOG.info("Angemeldet ueber %s.", weg)
-                return True
-            return False
-
-        if not await anmelden_mit_geduld():
-            return 1
-
-        stammdaten: dict[str, dict] = {}
-        vins: list[str] = []
-        # Letzter gueltiger Stand. Bleibt bei einer Stoerung stehen, damit der
-        # Endpunkt nicht ploetzlich "Fahrzeug unbekannt" meldet und damit ALTER
-        # weiterwaechst - daran haengt die Ausfallerkennung in Loxone.
-        # SEIT DEM DURCHGANG 01.10.2026 (C4) AUS loxone.json VORBELEGT. Bis
-        # 0.9.28 begann jeder Dienststart mit einem leeren Stand: startete der
-        # Dienst waehrend einer Cloud-Stoerung neu (Waechter, Upgrade, Neustart
-        # des LoxBerry), waren die zuletzt gemessenen Werte fort - gemessen:
-        # FAHRZEUG_UNBEKANNT (404) bzw. SOC=-;REICHW=- statt der Altwerte mit
-        # OK=0 (skoda_agenten/code/_agent/m4_neustart_stoerung.sh).
-        stand: dict = stand_vorbelegen()
-        # Gruppe 41 (B2): Merker der Vorklimatisierung und der Ankunft aus der Datei; Ladekosten der
-        # letzten Ladung je Fahrzeug (retained Thema, Zustand bis zur naechsten Ladung).
-        g41 = vorklima_merker_lesen()
-        lk = json_lesen(DATEI_LADEKOSTEN)
-        _G41["ladung"] = {str(k): v for k, v in lk.items() if isinstance(v, dict)}
-        ladung_mitschrift_holen(time.time())    # G6-Zusatz: offene Ladungen ueber einen Neustart retten
-        zyklus = 0
-        fehler_folge = 0
-        # VOR der Schleife gesetzt, nicht nur darin. Trifft SIGTERM den
-        # Dienst, waehrend die Anmeldung noch laeuft, wird der Rumpf der
-        # Schleife nie betreten - und das abschliessende
-        # 'return 0 if ok else 1' des --einmal-Laufs griff dann auf einen
-        # ungebundenen Namen zu. Heraus kam ein UnboundLocalError, den
-        # main() als 'Dienst abgebrochen' meldete: eine Fehlermeldung
-        # ueber die falsche Ursache.
+    while _LAUF:
+        cfg = config()
+        beginn = time.time()
         ok = 0
-
-        global _NEU_ANMELDEN, _ANTWORT_IM_LAUF
-        while _LAUF:
-            cfg = config()  # Aenderungen aus der Oberflaeche ohne Neustart uebernehmen
-            beginn = time.time()
-            ok = 0
-            fehler = ""
-            fahrzeuge: dict[str, dict] = {}
-            # _NEU_ANMELDEN wird hier NICHT geloescht (0.9.55): ein Anmeldefehler aus dem Wartetakt (Befehl in
-            # warteschlange() oder g41_takt()) setzt ihn NACH dem Lauf; bis 0.9.54 loeschte diese Zeile ihn, bevor
-            # anmeldung_verwerfen() ihn las, und die Neuanmeldung ging verloren. Geloescht wird nach Gebrauch.
-            _ABGEWIESEN_403.clear()     # Merker je Lauf (0.9.51)
-            _ANTWORT_IM_LAUF = False
-            # Hat die Cloud die Fahrzeugliste IN DIESEM LAUF geliefert? Nur dann
-            # gilt ein fehlendes Fahrzeug als entfernt (M4) - ein Ausfall des
-            # Abrufs ist keine Aussage ueber das Konto.
-            vins_frisch = False
-            try:
-                if not vins or zyklus % cfg["takt_stamm"] == 0:
-                    vins = sorted(await asyncio.wait_for(
-                        ms.list_vehicle_vins(), timeout=GRENZE_ABRUF))
-                    antwort_vermerken()  # die Fahrzeugliste hat geantwortet
-                    vins_frisch = True
-                nummern = nummern_zuordnen(vins)
-                for vin in sorted(vins):
-                    i = nummern.get(str(vin), 0)
-                    if not i:
-                        # Kann nur eintreten, wenn zustand.json nicht
-                        # beschreibbar ist. Dann lieber gar keine Nummer als
-                        # eine geratene: eine falsche Zuordnung schiebt die
-                        # Werte des einen Wagens unter den Namen des anderen.
-                        melde_gebremst("nummer_fehlt",
-                                       f"Fuer {vin[-6:]} liess sich keine feste "
-                                       f"Fahrzeugnummer vergeben (zustand.json nicht "
-                                       f"beschreibbar?) - das Fahrzeug wird "
-                                       f"uebersprungen.", 3600)
-                        continue
-                    # ANHALTEN WIRKT ZWISCHEN DEN FAHRZEUGEN. Ergaenzt
-                    # 31.08.2026. Ein Fahrzeug kostet bis zu neun Endpunkte
-                    # a GRENZE_ABRUF (30 s); bei zwei Wagen sind das im
-                    # Stoerfall ueber acht Minuten. bin/dienst.sh wartet beim
-                    # Anhalten 70 Sekunden und greift danach zu kill -9 -
-                    # genau dem, was es vermeiden will, weil ein Befehl dabei
-                    # spurlos verschwindet. Zwischen den Fahrzeugen
-                    # auszusteigen kostet nichts und bringt die schlimmste
-                    # Wartezeit auf die eines einzelnen Endpunkts herunter.
-                    if not _LAUF:
-                        break
-                    stammdaten.setdefault(vin, {})
-                    try:
-                        fahrzeuge[str(i)] = await fahrzeug_abrufen(
-                            ms, vin, stammdaten[vin], cfg, zyklus)
-                    except Exception as err:  # noqa: BLE001
-                        # Eigene Absicherung je Fahrzeug. Faellt eines mit
-                        # einer Ausnahme AUSSERHALB von endpunkt() aus, verwarf
-                        # das aeussere except bis 0.9.12 den ganzen Zyklus -
-                        # auch die bereits erfolgreich abgerufenen Fahrzeuge.
-                        anmeldung_vormerken(err, "fahrzeug")
-                        _LOG.error("Fahrzeug %d (%s) uebersprungen: %s",
-                                   i, vin[-6:], fehlertext(err))
-                ok = 1 if fahrzeuge and any(f.get("ok") for f in fahrzeuge.values()) else 0
-                if not vins:
-                    fehler = "Das Konto fuehrt kein Fahrzeug."
-                fehler_folge = 0 if ok else fehler_folge + 1
-            except Exception as err:  # noqa: BLE001
-                fehler = fehlertext(err)
-                fehler_folge += 1
-                melde_gebremst("abruf", f"Abruf fehlgeschlagen: {fehler}", 900)
-                anmeldung_vormerken(err, "abruf")
-
-            # Die Neuanmeldung haengt jetzt am Merker, nicht am aeusseren
-            # except - sie wird also auch ausgeloest, wenn der 401 an einem
-            # einzelnen Endpunkt oder an einem Schreibbefehl aufgetreten ist.
-            # 0.9.51: eine 403 verwirft nur, wenn in diesem Lauf kein Abruf geantwortet hat (anmeldung_verwerfen()).
-            verwerfen = anmeldung_verwerfen(_NEU_ANMELDEN, _ABGEWIESEN_403, _ANTWORT_IM_LAUF)
-            if verwerfen and _LAUF and not _NEU_ANMELDEN:
-                melde_gebremst("abweisung_403_alle",
-                               "Alle Abrufe dieses Laufs wurden mit HTTP 403 abgewiesen, keiner hat geantwortet - die "
-                               "Anmeldung wird verworfen und neu aufgebaut (%s)." % ", ".join(sorted(set(_ABGEWIESEN_403))), 900)
-            if not verwerfen and _ANTWORT_IM_LAUF and _LAUF:
-                abweisung_403_melden(_ABGEWIESEN_403)
-            if verwerfen and _LAUF:
-                _NEU_ANMELDEN = False
-                sitzung_loeschen()
-                # 0.9.43: der Zugang wird auch hier frisch gelesen (wie in anmelden_mit_geduld()). Bis 0.9.42 nahm die
-                # Neuanmeldung das z vom Dienststart - ein inzwischen berichtigtes Passwort kam nicht an, und war
-                # zugang.json beim Start noch leer, scheiterte jede Neuanmeldung bis zum naechsten Neustart.
-                z = zugang()
-                try:
-                    weg = await anmelden(ms, z, cfg)
-                    _LOG.info("Neu angemeldet ueber %s.", weg)
-                except Exception as err2:  # noqa: BLE001
-                    # Der Grund der NEUANMELDUNG ist der aussagekraeftige.
-                    # Bis 0.9.1 blieb hier der alte Text stehen, und der
-                    # Zustand meldete weiter "Sitzung abgelaufen", obwohl
-                    # in Wahrheit das Passwort nicht mehr stimmte - man
-                    # sucht dann an der falschen Stelle.
-                    fehler = fehlertext(err2)
-                    _LOG.error("Neuanmeldung fehlgeschlagen: %s", fehler)
-
-            # DER STAND WIRD JE FAHRZEUG ZUSAMMENGEFUEHRT. Behoben 31.08.2026.
-            #
-            # Bis 0.9.14 stand hier "stand = {ts, fahrzeuge}" - der ganze Satz
-            # wurde ersetzt. Zwei Folgen, beide still:
-            #
-            #  1. Faellt ein Fahrzeug mit einer Ausnahme AUSSERHALB von
-            #     endpunkt() aus, wird sein Eintrag gar nicht erst gesetzt.
-            #     Genuegte ein anderes Fahrzeug fuer ok=1, verschwand das
-            #     ausgefallene aus loxone.json: anzahl_fahrzeuge sank, und der
-            #     Endpunkt antwortete FAHRZEUG_UNBEKANNT statt OK=0.
-            #  2. Liefert ein Fahrzeug nur sein eigenes ok=0 mit lauter
-            #     Strichen, ueberschrieb dieser duenne Satz die zuletzt
-            #     gemessenen Werte - genau das, was abbild_schreiben() drei
-            #     Zeilen weiter als ausgeschlossen beschreibt.
-            #
-            # Und jedes Fahrzeug traegt jetzt seinen EIGENEN Zeitstempel. Das
-            # 'ok' ist seit 0.9.12 je Fahrzeug; das Alter war es nicht, und
-            # damit sah ein ausgefallenes Fahrzeug neben einem gesunden
-            # weiterhin frisch aus.
-            alt_f = dict(stand.get("fahrzeuge") or {})
-            zusammen: dict[str, dict] = {}
-            jetzt = int(time.time())
-            for nr in sorted(set(list(alt_f.keys()) + list(fahrzeuge.keys())),
-                             key=lambda s: (len(s), s)):
-                neu = fahrzeuge.get(nr)
-                if neu is not None and neu.get("ok"):
-                    neu["ts"] = jetzt
-                    zusammen[nr] = neu
+        fehler = ""
+        fahrzeuge: dict[str, dict] = {}
+        uebersprungen: set = set()
+        z = zugang()
+        kennung = schluessel_kennung(z["api_schluessel"])
+        sperren_pruefen(kennung)
+        vins, herkunft = fahrzeug_vins(cfg)
+        if herkunft != herkunft_gemeldet:
+            if herkunft == "zuordnung":
+                _LOG.warning("Keine VIN eingetragen - es gelten die %d VIN(s) aus der bisherigen Zuordnung "
+                             "(zustand.json). Bitte im Reiter Einstellungen bestaetigen und speichern.", len(vins))
+            herkunft_gemeldet = herkunft
+        api = Schnittstelle(z["api_schluessel"], _KONTINGENT) if z["api_schluessel"] else None
+        hindernis = abruf_hindernis(z, vins, herkunft)
+        nummern: dict = {}
+        if hindernis:
+            fehler = hindernis
+            melde_gebremst("hindernis_" + schluessel_kennung(hindernis), hindernis, 3600)
+        else:
+            nummern = nummern_zuordnen(vins)
+            for vin in vins:
+                if not _LAUF:
+                    break
+                i = nummern.get(str(vin), 0)
+                if not i:
+                    melde_gebremst("nummer_fehlt", f"Fuer {vin_kurz(vin)} liess sich keine feste Fahrzeugnummer "
+                                                   f"vergeben (zustand.json nicht beschreibbar?).", 3600)
                     continue
-                # Kein Erfolg fuer dieses Fahrzeug: die zuletzt gueltigen
-                # Werte bleiben stehen, aber sein ok geht auf 0 und sein
-                # Zeitstempel wird NICHT aufgefrischt. Genau daran haengt die
-                # Ausfallerkennung in Loxone.
-                behalten = dict(alt_f.get(nr) or {})
-                if not behalten:
-                    behalten = dict(neu or {})
-                if neu is not None:
-                    # Was der Lauf ueber den Ausfall weiss, gehoert dazu.
-                    for schluessel in ("ausfaelle", "ausfaelle_n", "vin"):
-                        if schluessel in neu:
-                            behalten[schluessel] = neu[schluessel]
-                behalten["ok"] = 0
-                zusammen[nr] = behalten
-            if zusammen:
-                stand = {"ts": jetzt if ok else stand.get("ts"),
-                         "fahrzeuge": zusammen}
-                if stand["ts"] is None:
-                    stand.pop("ts")
-
-            # AUS DEM KONTO ENTFERNTE FAHRZEUGE (M4, Durchgang 01.10.2026;
-            # Entscheidungen 8 und 16). Bis 0.9.28 fiel ein Eintrag aus alt_f nie
-            # heraus: ein entferntes Fahrzeug ging bis zum naechsten Neustart mit
-            # seinen Altwerten weiter hinaus, 'fahrzeuge' zaehlte es mit, und nach
-            # dem Neustart standen seine retained Themen fuer immer im Broker.
-            # Jetzt: liefert die Cloud die Liste und fehlt die VIN darin, verlaesst
-            # das Fahrzeug den Stand, seine retained Themen bekommen EINMAL "-",
-            # und seine Nummer bleibt in vin_nummern reserviert.
-            entfernt: list[str] = []
-            if vins_frisch:
-                im_konto = {str(nr) for v, nr in nummern_zuordnen(vins).items() if v in vins}
-                entfernt = [nr for nr in sorted(stand.get("fahrzeuge") or {})
-                            if nr not in im_konto]
-                if entfernt:
-                    stand["fahrzeuge"] = {k: v for k, v in stand["fahrzeuge"].items()
-                                          if k not in entfernt}
-                    _LOG.info("Fahrzeug(e) %s fuehrt das Konto nicht mehr - aus dem Abbild "
-                              "genommen, retained Themen einmal auf '-'.", ", ".join(entfernt))
-
-            # Wurde der Durchgang durch ein Beendigungssignal abgebrochen,
-            # wird NICHTS geschrieben. Ein halber Zyklus haette sonst ok=0
-            # und damit in Loxone eine Stoerung gemeldet, wo nur jemand den
-            # Dienst angehalten hat.
-            if not _LAUF:
-                break
-            if ok and fahrzeuge:
-                vorklima_nach_abruf(g41, cfg, fahrzeuge)
-            vorklima_melden(cfg, g41, time.time())
-            _HORCHER.pflegen(cfg)
-            empfehlung = _HORCHER.empfehlung(cfg)
-            zaehler = zaehler_naechster()
-            # Altes Praefix, "MQTT aus", "Werte behalten aus" (M5): vormerken und
-            # am Broker abraeumen, bevor unter dem neuen gesendet wird.
-            try:
-                mqtt_praefix_pflegen(cfg)
-            except Exception as err:  # noqa: BLE001
-                melde_gebremst("mqtt_vormerken", f"MQTT: Vormerken/Abraeumen alter Praefixe "
-                                                 f"uebersprungen ({fehlertext(err)}).")
-            abbild_schreiben(stand, cfg, ok, fehler, fehler_folge, zaehler, empfehlung,
-                             entfernt=entfernt)
-            praefix_haus_melden(thema_saeubern(cfg.get("mqtt_topic")))   # 0.9.54: melden, nicht anhalten
-            zustand_schreiben(haus_bereiche=list(_haus_bereiche().HB_BEREICHE),   # 0.9.54
-                              ok=ok, fehler=fehler, zyklus=zyklus, fehler_folge=fehler_folge,
-                              zaehler=zaehler, empfehlung=empfehlung,
-                              horcher=_HORCHER.grund if _HORCHER.grund else "",
-                              horcher_verbunden=1 if _HORCHER.verbunden else 0,   # Healthcheck (29.10.)
-                              pid=os.getpid(), intervall=cfg["intervall"],
-                              anzahl_fahrzeuge=len(stand["fahrzeuge"]),
-                              haus=haus_zustand(_HORCHER.haus, time.time()))
-
-            # Nr. 36 b: Ansagen - nach Abbild, MQTT und Zustand, in einem Hilfsfaden:
-            # die Bruecke ist ein Prozessaufruf (bis ANSAGE_FRIST_S), und die Schleife
-            # bleibt fuer Befehle und Abfahrtszeit frei.
-            try:
-                await asyncio.get_running_loop().run_in_executor(
-                    None, ansagen, cfg, fahrzeuge, ok, fehler_folge)
-            except Exception as err:  # noqa: BLE001
-                melde_gebremst("ansage", f"Ansage: {fehlertext(err)}", 3600)
-
-            # Gruppe 41 (G5, B1/B2/B5): die Vorklimatisierung laeuft im Wartetakt (g41_takt()), nach
-            # MG-Regeln, mit Merker in vorklima.json und dem eingestellten Fahrzeug - bis 0.9.33 stand hier
-            # ein fester Auftrag an Fahrzeug "1", als erledigt gemerkt, bevor das Ergebnis da war.
-            zyklus += 1
-            if einmal:
-                # Nicht mit return heraus: bis 0.9.12 wurde damit
-                # ms.disconnect() am Ende der Funktion uebersprungen, die
-                # Abmeldung bei Skoda unterblieb also genau in dem Aufruf,
-                # der zum Pruefen gedacht ist.
-                break
-
-            # Der Takt wird am BEGINN des Abrufs ausgerichtet, nicht an
-            # seinem Ende. Bis 0.9.12 wurde "rest" erst nach dem Abruf gesetzt
-            # und heruntergezaehlt; die tatsaechliche Zyklusdauer war Intervall
-            # PLUS Abrufdauer plus die Dauer aller nebenher bearbeiteten
-            # Befehle. Bei 300 s Vorgabe und 20 s Abruf waren es 320 s, bei
-            # gestoerter Cloud auch 600 - waehrend Oberflaeche und Selbsttest
-            # 300 nannten.
-            rest = max(1, int(cfg["intervall"] - (time.time() - beginn)))
-            if fehler_folge >= 3:
-                rest = min(3600, cfg["intervall"] * min(8, fehler_folge))
-                melde_gebremst("bremse",
-                               f"{fehler_folge} Fehlversuche - naechster Abruf erst in {rest} s.",
-                               1800)
-            while rest > 0 and _LAUF:
+                if vin in _VIN_GESPERRT:
+                    fehler = _VIN_GESPERRT[vin][1]
+                    continue
+                erlaubt, grund = _KONTINGENT.erlaubt(vin, "abruf")
+                if not erlaubt:
+                    kontingent_melden(vin, "gesperrt" if "keine Anfrage" in grund else "knapp", grund)
+                    uebersprungen.add(str(i))
+                    continue
+                kontingent_melden(vin, "frei", "")
                 try:
-                    if await warteschlange(ms, vins, cfg):
-                        break  # Sofortabruf angefordert
+                    fahrzeuge[str(i)] = await fahrzeug_abrufen(api, vin, cfg)
                 except Exception as err:  # noqa: BLE001
-                    _LOG.error("Warteschlange: %s", fehlertext(err))
-                # Gruppe 41: alle 10 s Vorklimatisierung, Ankunft, Preisprobe; alle 30 s die Frische der
-                # Haus-Quellen fuer den Reiter Test.
-                if rest % 10 == 0:
-                    try:
-                        if rest % 30 == 0:
-                            zustand_schreiben(haus=haus_zustand(_HORCHER.haus, time.time()))
-                        if await g41_takt(ms, vins, cfg, g41, stand):
-                            break  # Sofortabruf (Vorklima Versuch 2 oder Ankunft)
-                    except Exception as err:  # noqa: BLE001
-                        _LOG.error("Gruppe 41: %s", fehlertext(err))
-                await asyncio.sleep(1)
-                rest -= 1
+                    if isinstance(err, ApiFehler):
+                        api_sperre_vermerken(err, vin)
+                    fehler = fehlertext(err)
+                    melde_gebremst("abruf_" + vin[-6:] + "_" + str(getattr(err, "status", "")),
+                                   f"Abruf {vin_kurz(vin)} fehlgeschlagen: {fehler}", 900)
+                    fahrzeuge[str(i)] = {"vin": vin, "ok": 0, "ausfaelle": {"abruf": fehler}, "ausfaelle_n": 1}
+                    if _SCHLUESSEL_GESPERRT:
+                        break
+            ok = 1 if any(f.get("ok") for f in fahrzeuge.values()) else 0
+            if not fahrzeuge and uebersprungen and not fehler:
+                ok = 1 if any((stand.get("fahrzeuge") or {}).get(n, {}).get("ok") for n in uebersprungen) else 0
+        if fahrzeuge or hindernis:
+            fehler_folge = 0 if ok else fehler_folge + 1
 
-        _HORCHER.schliessen()
+        alt_f = dict(stand.get("fahrzeuge") or {})
+        zusammen: dict[str, dict] = {}
+        jetzt = int(time.time())
+        for nr in sorted(set(list(alt_f.keys()) + list(fahrzeuge.keys())), key=lambda s: (len(s), s)):
+            neu = fahrzeuge.get(nr)
+            if neu is not None and neu.get("ok"):
+                neu["ts"] = jetzt
+                zusammen[nr] = neu
+                continue
+            behalten = dict(alt_f.get(nr) or {})
+            if nr in uebersprungen and behalten:
+                zusammen[nr] = behalten
+                continue
+            if not behalten:
+                behalten = dict(neu or {})
+            if neu is not None:
+                for schluessel in ("ausfaelle", "ausfaelle_n", "vin"):
+                    if schluessel in neu:
+                        behalten[schluessel] = neu[schluessel]
+            behalten["ok"] = 0
+            zusammen[nr] = behalten
+        if zusammen:
+            stand = {"ts": jetzt if (ok and fahrzeuge) else stand.get("ts"), "fahrzeuge": zusammen}
+            if stand["ts"] is None:
+                stand.pop("ts")
+
+        entfernt: list[str] = []
+        if vins and not hindernis:
+            eingetragen = {str(nummern.get(v)) for v in vins if nummern.get(v)}
+            entfernt = [nr for nr in sorted(stand.get("fahrzeuge") or {}) if nr not in eingetragen]
+            if entfernt:
+                stand["fahrzeuge"] = {k: v for k, v in stand["fahrzeuge"].items() if k not in entfernt}
+                _LOG.info("Fahrzeug(e) %s ist keine VIN mehr zugeordnet - aus dem Abbild genommen, "
+                          "retained Themen einmal auf '-'.", ", ".join(entfernt))
+
+        if not _LAUF:
+            break
+        if ok and fahrzeuge:
+            vorklima_nach_abruf(g41, cfg, fahrzeuge)
+        vorklima_melden(cfg, g41, time.time())
+        _HORCHER.pflegen(cfg)
+        empfehlung = _HORCHER.empfehlung(cfg)
+        zaehler = zaehler_naechster()
         try:
-            await asyncio.wait_for(ms.disconnect(), timeout=GRENZE_ABRUF)
-        except Exception:  # noqa: BLE001
-            pass
+            mqtt_praefix_pflegen(cfg)
+        except Exception as err:  # noqa: BLE001
+            melde_gebremst("mqtt_vormerken", f"MQTT: Vormerken/Abraeumen alter Praefixe "
+                                             f"uebersprungen ({fehlertext(err)}).")
+        ablauf = _KONTINGENT.schluessel_ablauf() if z["api_schluessel"] else None
+        tage = schluessel_tage(ablauf)
+        if tage is not None and tage <= SCHLUESSEL_WARNTAGE:
+            melde_gebremst("schluessel_ablauf",
+                           "Der API-Schluessel laeuft am %s ab (%s). In der MySkoda-App rechtzeitig einen neuen "
+                           "Schluessel anlegen und im Reiter Einstellungen eintragen." % (
+                               time.strftime("%d.%m.%Y %H:%M", time.localtime(ablauf)),
+                               "abgelaufen" if tage < 0 else "noch %d Tage" % tage), 86400)
+        abbild_schreiben(stand, cfg, ok, fehler, fehler_folge, zaehler, empfehlung,
+                         entfernt=entfernt, schluessel_ablauf=ablauf)
+        praefix_haus_melden(thema_saeubern(cfg.get("mqtt_topic")))
+        kont = {}
+        for vin in vins:
+            lg = _KONTINGENT.lage(vin)
+            kont[vin_kurz(vin)] = {"rest": lg["rest"], "grenze": lg["grenze"], "sperre_bis": lg["sperre_bis"]}
+        zustand_schreiben(haus_bereiche=list(_haus_bereiche().HB_BEREICHE),
+                          ok=ok, fehler=fehler, zyklus=zyklus, fehler_folge=fehler_folge,
+                          zaehler=zaehler, empfehlung=empfehlung,
+                          horcher=_HORCHER.grund if _HORCHER.grund else "",
+                          horcher_verbunden=1 if _HORCHER.verbunden else 0,
+                          pid=os.getpid(), intervall=cfg["intervall"],
+                          anzahl_fahrzeuge=len(stand.get("fahrzeuge") or {}),
+                          haus=haus_zustand(_HORCHER.haus, time.time()),
+                          vin_herkunft=herkunft, schluessel_ablauf=ablauf or 0,
+                          schluessel_gesperrt=_SCHLUESSEL_GESPERRT.get("art", ""), kontingent=kont)
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                None, ansagen, cfg, fahrzeuge, ok, fehler_folge)
+        except Exception as err:  # noqa: BLE001
+            melde_gebremst("ansage", f"Ansage: {fehlertext(err)}", 3600)
+
+        zyklus += 1
+        if einmal:
+            break
+
+        rest = max(1, int(cfg["intervall"] - (time.time() - beginn)))
+        if fehler_folge >= 3:
+            rest = min(3600, cfg["intervall"] * min(8, fehler_folge))
+            melde_gebremst("bremse",
+                           f"{fehler_folge} Fehlversuche - naechster Abruf erst in {rest} s.", 1800)
+        while rest > 0 and _LAUF:
+            try:
+                if await warteschlange(api, vins, cfg):
+                    break
+            except Exception as err:  # noqa: BLE001
+                _LOG.error("Warteschlange: %s", fehlertext(err))
+            if rest % 10 == 0 and (hindernis or _SCHLUESSEL_GESPERRT) and (
+                    schluessel_kennung(zugang()["api_schluessel"]) != kennung
+                    or fahrzeug_vins(config())[0] != vins):
+                break
+            if rest % 10 == 0:
+                try:
+                    if rest % 30 == 0:
+                        zustand_schreiben(haus=haus_zustand(_HORCHER.haus, time.time()))
+                    if await g41_takt(api, vins, cfg, g41, stand):
+                        break
+                except Exception as err:  # noqa: BLE001
+                    _LOG.error("Gruppe 41: %s", fehlertext(err))
+            await asyncio.sleep(1)
+            rest -= 1
+
+    _HORCHER.schliessen()
     _LOG.info("Dienst beendet.")
     if einmal:
         return 0 if ok else 1
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Wachzeichen - aufgerufen vom Minutencron, NICHT vom Dienst
-#
-# Der Hausstandard verlangt vier Lebenszeichen-Themen. Drei davon schickt der
-# Dienst selbst (status/ok, status/ts, status/zaehler). Das vierte darf er
-# nicht schicken: ob der Dauerlaeufer laeuft, MISST der Cron-Lauf - ein
-# Dienst, der seinen eigenen Tod melden soll, ist der falsche Zeuge. Es gibt
-# ueber den UDP-Eingang des Gateways auch keinen letzten Willen.
-#
-# Deshalb dieser eigene Aufruf. Er redet nicht mit der Cloud, meldet sich
-# nirgends an und braucht keine Zugangsdaten - er liest die PID-Datei, prueft
-# sie so streng wie dienst.sh und schickt eine einzige Zeile.
-# ---------------------------------------------------------------------------
 def dienst_laeuft() -> int:
     """1, wenn der Abrufdienst laeuft. Argumentweise geprueft wie in dienst.sh."""
     try:
@@ -5221,34 +4988,27 @@ def wachzeichen() -> int:
 # ---------------------------------------------------------------------------
 # Selbsttest - beantwortet ohne Netz und ohne Loxone, ob die Einrichtung traegt
 # ---------------------------------------------------------------------------
+PYTHON_MINDEST = (3, 9)
+
+
 def selbsttest() -> int:
     zeilen = []
     fehler = 0
 
     v = sys.version_info
-    if v >= (3, 13):
-        zeilen.append(f"[OK]   Python {v.major}.{v.minor}.{v.micro} (myskoda verlangt 3.13 oder neuer)")
+    if v >= PYTHON_MINDEST:
+        zeilen.append(f"[OK]   Python {v.major}.{v.minor}.{v.micro} (verlangt {PYTHON_MINDEST[0]}.{PYTHON_MINDEST[1]} "
+                      f"oder neuer; die Abfragen laufen mit der Standardbibliothek)")
     else:
         fehler += 1
-        zeilen.append(f"[FEHL] Python {v.major}.{v.minor}.{v.micro} ist zu alt - "
-                      f"myskoda ab 2.0.0 verlangt 3.13 oder neuer")
+        zeilen.append(f"[FEHL] Python {v.major}.{v.minor}.{v.micro} ist zu alt - verlangt "
+                      f"{PYTHON_MINDEST[0]}.{PYTHON_MINDEST[1]} oder neuer")
 
     venv = SELF / "venv" / "bin" / "python3"
     zeilen.append(f"[{'OK]  ' if venv.exists() else 'FEHL]'} Virtuelle Umgebung: {venv}")
     if not venv.exists():
         fehler += 1
-
-    try:
-        import importlib.metadata as md
-        from myskoda import MySkoda  # noqa: F401
-        try:
-            fassung = md.version("myskoda")
-        except Exception:  # noqa: BLE001
-            fassung = "unbekannt"
-        zeilen.append(f"[OK]   Bibliothek myskoda geladen, Fassung {fassung}")
-    except Exception as err:  # noqa: BLE001
-        fehler += 1
-        zeilen.append(f"[FEHL] Bibliothek myskoda laesst sich nicht laden: {err}")
+    zeilen.append(f"[INFO] Schnittstelle: {api_basis()}")
 
     for name, pfad in (("Konfiguration", PCONFIG), ("Daten", PDATA), ("Log", PLOG)):
         schreibbar = os.access(pfad, os.W_OK) if pfad.exists() else False
@@ -5257,25 +5017,15 @@ def selbsttest() -> int:
             fehler += 1
 
     z = zugang()
-    # Ein Pruefknopf darf die FORM eines Geheimnisses beurteilen, nie seinen Wert zeigen.
-    if z["email"] and "@" in z["email"]:
-        zeilen.append(f"[OK]   Skoda-Benutzername hinterlegt ({z['email'][:2]}...@..., "
-                      f"{len(z['email'])} Zeichen)")
-    elif z["email"]:
-        fehler += 1
-        zeilen.append("[FEHL] Der Skoda-Benutzername sieht nicht wie eine E-Mail-Adresse aus")
-    else:
-        fehler += 1
-        zeilen.append("[FEHL] Kein Skoda-Benutzername hinterlegt")
-    if z["passwort"]:
-        zeilen.append(f"[OK]   Passwort hinterlegt ({len(z['passwort'])} Zeichen, "
+    if z["api_schluessel"]:
+        zeilen.append(f"[OK]   API-Schluessel hinterlegt ({len(z['api_schluessel'])} Zeichen, "
                       f"Inhalt wird nicht angezeigt)")
     else:
         fehler += 1
-        zeilen.append("[FEHL] Kein Passwort hinterlegt")
-    # Die Zeile ueber die S-PIN ist mit 0.9.11 entfallen: das Plugin hat
-    # sie nie benutzt, und ein Selbsttest, der ueber ein unbenutztes
-    # Geheimnis Auskunft gibt, laesst es wichtig aussehen.
+        zeilen.append("[FEHL] Kein API-Schluessel hinterlegt (in der MySkoda-App anlegen, Reiter Einstellungen)")
+    if z["email"] or z["passwort"]:
+        zeilen.append("[INFO] Benutzername/Passwort der frueheren Anmeldung sind noch gespeichert und werden "
+                      "nicht mehr benutzt (Reiter Einstellungen: loeschen)")
     try:
         rechte = oct(DATEI_ZUGANG.stat().st_mode & 0o777)
         passt = (DATEI_ZUGANG.stat().st_mode & 0o077) == 0
@@ -5287,20 +5037,36 @@ def selbsttest() -> int:
         fehler += 1
         zeilen.append(f"[FEHL] Zugangsdatei fehlt: {DATEI_ZUGANG}")
 
-    if DATEI_MARKE.exists():
-        try:
-            r = DATEI_MARKE.stat().st_mode & 0o777
-            passt = (r & 0o077) == 0
-            zeilen.append(f"[{'OK]  ' if passt else 'FEHL]'} Rechte der gemerkten Sitzung: "
-                          f"{oct(r)} (erwartet 0o600)")
-            if not passt:
-                fehler += 1
-        except OSError:
-            pass
-
     c = config()
-    zeilen.append(f"[INFO] Takt {c['intervall']} s, Stammdaten alle {c['takt_stamm']} Takte, "
-                  f"Wartung alle {c['takt_wartung']} Takte")
+    vins, herkunft = fahrzeug_vins(c)
+    if herkunft == "einstellung":
+        zeilen.append(f"[OK]   {len(vins)} VIN(s) eingetragen: " + ", ".join(vin_kurz(x) for x in vins))
+    elif herkunft == "zuordnung":
+        zeilen.append(f"[INFO] Keine VIN eingetragen - es gelten {len(vins)} VIN(s) der bisherigen Zuordnung; "
+                      f"bitte im Reiter Einstellungen bestaetigen")
+    elif herkunft == "abgewiesen":
+        fehler += 1
+        zeilen.append("[FEHL] Die eingetragene VIN-Liste ist unzulaessig")
+    else:
+        fehler += 1
+        zeilen.append("[FEHL] Keine VIN eingetragen")
+    ablauf = _KONTINGENT.schluessel_ablauf()
+    if ablauf:
+        tage = schluessel_tage(ablauf)
+        zeilen.append(f"[{'OK]  ' if tage > SCHLUESSEL_WARNTAGE else 'FEHL]'} Schluessel gueltig bis "
+                      f"{time.strftime('%d.%m.%Y %H:%M', time.localtime(ablauf))} (noch {tage} Tage, zuletzt "
+                      f"von Skoda gemeldet)")
+        if tage <= SCHLUESSEL_WARNTAGE:
+            fehler += 1
+    else:
+        zeilen.append("[INFO] Ablauf des Schluessels noch nicht bekannt (kommt mit der ersten erfolgreichen Antwort)")
+    for x in vins:
+        lg = _KONTINGENT.lage(x)
+        zeilen.append(f"[INFO] Kontingent {vin_kurz(x)}: {lg['rest']} von {lg['grenze']} Anfragen je Stunde frei"
+                      + (f", gesperrt bis {time.strftime('%H:%M:%S', time.localtime(lg['sperre_bis']))}"
+                         if lg["sperre_bis"] else ""))
+    zeilen.append(f"[INFO] Takt {c['intervall']} s: {int(3600 / c['intervall'])} Abrufe je Stunde und VIN "
+                  f"von {KONTINGENT_GRENZE}; {KONTINGENT_RESERVE} Anfragen bleiben fuer Befehle zurueck")
     zeilen.append(f"[INFO] Schreibende Befehle: "
                   f"{'zugelassen' if c.get('steuerung_ein') else 'gesperrt'}, "
                   f"Zieltemperatur erlaubt von {c['temp_min']} bis {c['temp_max']} Grad")
@@ -5313,19 +5079,7 @@ def selbsttest() -> int:
     else:
         zeilen.append(f"[OK]   Heimatort {c['heim_breite']}, {c['heim_laenge']}, "
                       f"Radius {c['heim_radius']} m")
-    # Ein Takt, der die Sperre der Gegenstelle herausfordert, gehoert benannt.
-    if c["intervall"] < 300 or c["takt_stamm"] < 4:
-        zeilen.append(f"[FEHL] Takt {c['intervall']} s bei Stammdaten alle {c['takt_stamm']} "
-                      f"Takte: neun Endpunkte je Fahrzeug in dieser Dichte fuehren zu "
-                      f"HTTP 429. Unter 5 Minuten ist erfahrungsgemaess zu dicht.")
-        fehler += 1
 
-    # ZUERST der eigene Haken. Bis 0.9.12 pruefte diese Stelle ausschliesslich
-    # das LoxBerry-Gateway; cfg['mqtt_ein'] - der Schalter, der bestimmt, ob
-    # DIESES Plugin ueberhaupt sendet - wurde nirgends abgefragt. Bei
-    # ausgeschaltetem Haken stand hier eine gruene MQTT-Zeile mit Broker und
-    # UDP-Port, obwohl kein einziges Thema veroeffentlicht wurde. Ein Haken,
-    # der etwas bestaetigt, das nicht geschieht, ist schlimmer als keiner.
     if c.get("mqtt_ein"):
         zeilen.append(f"[OK]   Dieses Plugin sendet ueber MQTT, Themenpraefix "
                       f"'{c.get('mqtt_topic')}'"
@@ -5390,16 +5144,16 @@ def selbsttest() -> int:
                       f"{lox.get('anzahl_fahrzeuge')} Fahrzeug(e)")
         for nummer, f in (lox.get("fahrzeuge") or {}).items():
             aus = f.get("ausfaelle") or {}
-            zeilen.append(f"[INFO] Fahrzeug {nummer}: {f.get('modell') or 'ohne Namen'}, "
+            zeilen.append(f"[INFO] Fahrzeug {nummer}: {f.get('name') or 'ohne Namen'}, "
                           f"{len(aus)} ausgefallene Abrufe"
                           + (": " + ", ".join(sorted(aus)) if aus else ""))
     else:
         zeilen.append("[INFO] Es hat noch kein Abruf stattgefunden")
 
     zeilen.append("")
-    zeilen.append("Nicht geprueft, weil dafuer ein Skoda-Konto und ein Fahrzeug noetig sind:")
-    zeilen.append("  - ob die Anmeldung an der Skoda-Cloud gelingt")
-    zeilen.append("  - ob dieses Fahrzeug die abgefragten Endpunkte ueberhaupt beantwortet")
+    zeilen.append("Nicht geprueft, weil dafuer ein Netzabruf noetig ist (Reiter Test, 'Schluessel pruefen'):")
+    zeilen.append("  - ob Skoda den API-Schluessel fuer die eingetragenen VINs annimmt")
+    zeilen.append("  - welche Teile dieses Fahrzeug liefert (Liste 'errors' der Antwort)")
     zeilen.append("  - ob die schreibenden Befehle am Fahrzeug die erwartete Wirkung haben")
     zeilen.append("  - ob die Vorklimatisierung zur Abfahrtszeit am Fahrzeug wirkt")
     zeilen.append("Am Broker eines LoxBerry gemessen (17.09.2026, paho-mqtt 2.1.0): das Mithoeren")
@@ -5408,8 +5162,43 @@ def selbsttest() -> int:
     return 1 if fehler else 0
 
 
+def schluessel_test() -> int:
+    """Eine echte Abfrage je VIN (Reiter Test). Je VIN eine Zeile, Werte ohne Semikolon; der Schluessel erscheint nie."""
+    z = zugang()
+    cfg = config()
+    vins, herkunft = fahrzeug_vins(cfg)
+    zeilen = []
+    hindernis = abruf_hindernis(z, vins, herkunft) if not z["api_schluessel"] or not vins else ""
+    if hindernis:
+        print("SCHLUESSELTEST;ERGEBNIS=nicht_moeglich;TEXT=%s" % hindernis.replace(";", ","))
+        return 1
+    api = Schnittstelle(z["api_schluessel"], _KONTINGENT)
+    schlecht = 0
+    for vin in vins:
+        erlaubt, grund = _KONTINGENT.erlaubt(vin, "befehl")
+        if not erlaubt:
+            zeilen.append((vin, "kontingent", 0, grund))
+            schlecht += 1
+            continue
+        try:
+            antwort = api.fahrzeug(vin)
+            fehlt = [str(e.get("type")) for e in (antwort.get("errors") or []) if isinstance(e, dict)]
+            zeilen.append((vin, "ok", 200, ("Teile ohne Daten: " + ", ".join(fehlt)) if fehlt else "vollstaendig"))
+        except ApiFehler as err:
+            zeilen.append((vin, err.art or "fehler", err.status, api_fehlertext(err)))
+            schlecht += 1
+    ablauf = _KONTINGENT.schluessel_ablauf()
+    for vin, art, status, text_ in zeilen:
+        lg = _KONTINGENT.lage(vin)
+        print("SCHLUESSELTEST;VIN=%s;ERGEBNIS=%s;HTTP=%s;REST=%d;GRENZE=%d;SPERRE=%d;ABLAUF=%d;TEXT=%s" % (
+            vin_kurz(vin), art, status, lg["rest"], lg["grenze"], lg["sperre_bis"], ablauf or 0,
+            str(text_).replace(";", ",").replace("\n", " ")))
+    return 1 if schlecht else 0
+
+
 # Die Schalter, die dieses Skript kennt. Alles andere beendet es mit Antwort.
-ERLAUBTE_SCHALTER = ("--einmal", "--selbsttest", "--wachzeichen", "--mqtt-leeren", "--signal-test")
+ERLAUBTE_SCHALTER = ("--einmal", "--selbsttest", "--wachzeichen", "--mqtt-leeren", "--signal-test",
+                     "--schluessel-test")
 
 
 def main() -> int:
@@ -5440,10 +5229,12 @@ def main() -> int:
         return 0 if e == "angenommen" else 1
     # Der Umlauf gehoert dem Dauerlaeufer allein - siehe log_einrichten().
     # Selbsttest und Minutencron haengen nur an.
-    kurzlaeufer = "--selbsttest" in sys.argv or "--wachzeichen" in sys.argv
+    kurzlaeufer = "--selbsttest" in sys.argv or "--wachzeichen" in sys.argv or "--schluessel-test" in sys.argv
     log_einrichten(dauerlaeufer=not kurzlaeufer)
     if "--selbsttest" in sys.argv:
         return selbsttest()
+    if "--schluessel-test" in sys.argv:
+        return schluessel_test()
     if "--wachzeichen" in sys.argv:
         return wachzeichen()
     signal.signal(signal.SIGTERM, signal_behandeln)

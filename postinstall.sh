@@ -14,7 +14,7 @@
 #                  Pfad, der in $1 faelschlich vermutet wird.
 #
 # Legt an: Konfigurations-, Daten- und Logordner, die Zugangsdatei mit Rechten
-# 0600 und die virtuelle Python-Umgebung samt der Bibliothek myskoda.
+# 0600 und die virtuelle Python-Umgebung.
 #
 # WICHTIG (PEP 668): Debian 12/13 kennzeichnen die System-Python-Umgebung als
 # extern verwaltet. Ein systemweites "pip3 install" wird mit
@@ -23,11 +23,8 @@
 # darauf. JEDER Rueckgabewert wird geprueft: eine Installation, die "ALLES
 # ERLEDIGT" meldet, obwohl die venv fehlschlug, ist schlimmer als ein Abbruch.
 #
-# ZWEITE WICHTIGE VORAUSSETZUNG: myskoda verlangt ab Fassung 2.0.0
-# Python 3.13 (pyproject: requires-python >= 3.13.0). Debian 12 (Bookworm)
-# liefert 3.11, Debian 13 (Trixie) liefert 3.13. Auf einem zu alten System
-# bricht dieses Skript mit einer benannten Meldung ab, statt stillschweigend
-# ein totes Plugin zu hinterlassen.
+# ZWEITE VORAUSSETZUNG: Python 3.9 oder neuer. Auf einem zu alten System
+# bricht dieses Skript mit einer benannten Meldung ab.
 
 # [upgrade_daten] Gemeinsamer Baustein (Werkzeuge/gemeinsam/upgrade_daten.sh): vor allem anderen den Datenordner
 # [upgrade_daten] aus der Sicherung von preupgrade.sh zurueckspielen, ohne eine Datei der neuen Installation zu
@@ -163,12 +160,6 @@ alt_entfernen() {
         rm -f "$1"
     fi
 }
-
-# Fassung der Bibliothek. Auf eine Fassung festgenagelt, damit eine
-# Installation von heute morgen und eine von heute abend dasselbe ergeben.
-# 2.16.1 ist die Fassung, gegen die dieses Plugin gebaut wurde; die
-# Feldnamen im Dienst stammen aus ihren Datenklassen.
-LIBVERSION="2.16.1"
 
 mkdir -p "$PDATA" "$PLOG" "$PCONFIG" "$PDATA/befehle" "$PDATA/antworten" || {
     echo "<FAIL> Ordner konnten nicht angelegt werden."
@@ -329,7 +320,7 @@ chmod 600 "$PCONFIG/skoda.json" 2>/dev/null
 # WARUM DIESER BLOCK HIER OBEN STEHT UND NICHT MEHR UNTEN
 #
 # Bis 0.9.13 stand er hinter dem Python-, venv- und pip-Abschnitt, also
-# hinter sechs "exit 1". Scheiterte "pip install myskoda" - und dafuer
+# hinter sechs "exit 1". Scheiterte die Installation der Bibliothek - und dafuer
 # genuegt eine fehlende Internetverbindung -, wurde er nie erreicht: die
 # S-PIN blieb in zugang.json UND in der Zweitschrift stehen, waehrend
 # README und Hilfe zusagen, sie werde entfernt. Ein Geheimnis, das laut
@@ -403,22 +394,14 @@ fi
 
 # ---------- Python suchen ----------
 PY=""
-for k in python3.15 python3.14 python3.13; do
-    if command -v "$k" >/dev/null 2>&1; then PY="$k"; break; fi
-done
-if [ -z "$PY" ] && command -v python3 >/dev/null 2>&1; then
-    if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,13) else 1)'; then
+if command -v python3 >/dev/null 2>&1; then
+    if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,9) else 1)'; then
         PY="python3"
     fi
 fi
 if [ -z "$PY" ]; then
     HAVE=$(python3 -V 2>&1 || echo "kein python3")
-    echo "<FAIL> Es wurde kein Python 3.13 oder neuer gefunden (gefunden: $HAVE)."
-    echo "<FAIL> Die Bibliothek myskoda setzt ab Fassung 2.0.0 Python >= 3.13 voraus."
-    echo "<FAIL> Debian 12 (Bookworm) liefert nur 3.11 - dort laeuft auch die letzte"
-    echo "<FAIL> aeltere myskoda-Fassung (1.2.3, verlangt 3.12) nicht."
-    echo "<FAIL> Abhilfe: LoxBerry auf Debian 13 (Trixie, Python 3.13) heben oder"
-    echo "<FAIL> Python 3.13 zusaetzlich installieren."
+    echo "<FAIL> Es wurde kein Python 3.9 oder neuer gefunden (gefunden: $HAVE)."
     echo "<FAIL> Das Plugin bleibt installiert, der Dienst kann aber nicht starten."
     exit 1
 fi
@@ -427,7 +410,7 @@ echo "<INFO> Verwendetes Python: $PY ($($PY -V 2>&1))"
 # ---------- virtuelle Umgebung ----------
 BRAUCHBAR=0
 if [ -x "$VENV/bin/python3" ]; then
-    if "$VENV/bin/python3" -c 'import sys; sys.exit(0 if sys.version_info >= (3,13) else 1)' 2>/dev/null; then
+    if "$VENV/bin/python3" -c 'import sys; sys.exit(0 if sys.version_info >= (3,9) else 1)' 2>/dev/null; then
         BRAUCHBAR=1
     fi
 fi
@@ -451,36 +434,12 @@ fi
 timeout 900 "$VENV/bin/python3" -m pip install --disable-pip-version-check --upgrade pip setuptools wheel >/dev/null 2>&1 || \
     echo "<INFO> pip liess sich nicht aktualisieren - wird mit der vorhandenen Fassung versucht."
 
-echo "<INFO> Installiere myskoda $LIBVERSION (benoetigt eine Internetverbindung) ..."
-if ! timeout 2400 "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-cache-dir "myskoda==$LIBVERSION"; then
-    echo "<INFO> Feste Fassung $LIBVERSION nicht installierbar - versuche die neueste."
-    if ! timeout 2400 "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-cache-dir "myskoda"; then
-        echo "<FAIL> myskoda konnte nicht installiert werden."
-        echo "<FAIL> Haeufigste Ursachen: keine Internetverbindung, oder PyPI war"
-        echo "<FAIL> nicht erreichbar."
-        exit 1
-    fi
-    # Ersatzweg gegangen - und angezeigt, sonst wird aus dem Ersatz unbemerkt
-    # der Normalfall. Bei einer anderen Fassung koennen sich Feldnamen
-    # geaendert haben.
-    echo "<INFO> ERSATZWEG: Es wurde die neueste Fassung statt $LIBVERSION installiert."
-    echo "<INFO> Falls Werte leer bleiben, im Reiter Test 'Rohdaten als JSON ansehen'"
-    echo "<INFO> aufrufen und die Feldnamen vergleichen."
-fi
-
-# Rueckgabewert allein genuegt nicht - es wird nachgesehen, ob sich die
-# Bibliothek auch laden laesst.
-#
-# Der GRUND wird zitiert - seit 0.9.21. Bis 0.9.20 ging die Fehlerausgabe
-# nach /dev/null, und im Installationsprotokoll stand nur "laesst sich nicht
-# laden". Welche Abhaengigkeit fehlt, stand nirgends.
-if ! LADEFEHLER=$("$VENV/bin/python3" -c 'from myskoda import MySkoda' 2>&1); then
-    echo "<FAIL> myskoda ist installiert, laesst sich aber nicht laden. Letzte Zeilen:"
+if ! LADEFEHLER=$("$VENV/bin/python3" -c 'import json, ssl, urllib.request' 2>&1); then
+    echo "<FAIL> Die Standardbibliothek des Python ist unvollstaendig (json, ssl, urllib). Letzte Zeilen:"
     printf '%s\n' "$LADEFEHLER" | tail -n 5 | sed 's/^/<FAIL>     /'
     exit 1
 fi
-IST=$("$VENV/bin/python3" -c 'import importlib.metadata as m; print(m.version("myskoda"))' 2>/dev/null || echo "unbekannt")
-echo "<OK> myskoda geladen, Fassung $IST"
+echo "<OK> Abfragen ueber die MySkoda Public API mit der Standardbibliothek; myskoda wird nicht mehr installiert."
 
 # ---------------------------------------------------------------------------
 # paho-mqtt - FREIWILLIG, und ein Fehlschlag ist KEIN Fehlschlag
@@ -633,18 +592,11 @@ fi
 # (gemessen 24.09.2026 in WSL, Pruefung-Skoda-Connect-NG-0.9.26, Fall b).
 #
 # Entschieden wird nach dem INHALT, nicht nach der Upgrade-Marke. Eine
-# Inhaltspruefung fuer zugang.json hat diese Linie sonst nicht (das
-# Zurueckspielen oben fragt nur "leer oder {}"); genommen wird deshalb das
-# einfachste belastbare Merkmal: E-Mail UND Passwort als nicht leerer Text -
-# genau die beiden Felder, die sk_zugang_speichern() in
-# webfrontend/html/sk_lib.php schreibt und ohne die der Dienst sich nicht
-# anmelden kann. Ein leeres Konto ({"email":"","passwort":""}, siehe
-# preupgrade.sh) zaehlt als nicht eingerichtet. "$PY" ist hier sicher
-# bestimmt (Abbruch weiter oben, wenn nicht).
+# Seit 0.9.57 zaehlt allein der API-Schluessel der MySkoda Public API.
 if "$PY" -c 'import json,sys
 d=json.load(open(sys.argv[1],encoding="utf-8"))
 ok=lambda k: isinstance(d.get(k),str) and d.get(k).strip()!=""
-sys.exit(0 if isinstance(d,dict) and ok("email") and ok("passwort") else 1)' \
+sys.exit(0 if isinstance(d,dict) and ok("api_schluessel") else 1)' \
         "$PCONFIG/zugang.json" >/dev/null 2>&1; then
     # Die Schlusszeile richtet sich nach der Marke (I1): eine Neuinstallation
     # heisst nicht "Aktualisierung abgeschlossen".
@@ -664,7 +616,17 @@ else
     else
         echo "<OK> Installation abgeschlossen."
     fi
-    echo "<INFO> Bitte die Plugin-Oberflaeche oeffnen, die Zugangsdaten des MySkoda-Kontos"
-    echo "<INFO> eintragen und den Dienst im Reiter Einstellungen starten."
+    if "$PY" -c 'import json,sys
+d=json.load(open(sys.argv[1],encoding="utf-8"))
+sys.exit(0 if isinstance(d,dict) and (d.get("email") or d.get("passwort")) else 1)' \
+            "$PCONFIG/zugang.json" >/dev/null 2>&1; then
+        echo "<WARNING> Skoda hat die Anmeldung mit Benutzername und Passwort abgeschaltet. Seit 0.9.57"
+        echo "<WARNING> fragt das Plugin ueber die MySkoda Public API ab. In der MySkoda-App einen"
+        echo "<WARNING> API-Schluessel fuer das Fahrzeug anlegen, ihn im Reiter Einstellungen eintragen,"
+        echo "<WARNING> die VIN(s) bestaetigen und den Dienst starten. Bis dahin bleibt der Dienst angehalten."
+    else
+        echo "<INFO> Bitte in der MySkoda-App einen API-Schluessel anlegen, ihn mit der VIN im Reiter"
+        echo "<INFO> Einstellungen eintragen und den Dienst dort starten."
+    fi
 fi
 exit 0

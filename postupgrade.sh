@@ -23,7 +23,7 @@
 # beim Upgrade. postinstall lief also zweimal.
 #
 # Das ist nicht bloss unschoen: postinstall.sh legt die virtuelle Umgebung an
-# und holt myskoda samt Abhaengigkeiten mit "pip install --no-cache-dir" aus
+# und holt die Pakete der Umgebung mit "pip install --no-cache-dir" aus
 # dem Netz. Auf einem Raspberry Pi dauert das Minuten - und es geschah bei
 # jedem Upgrade doppelt.
 #

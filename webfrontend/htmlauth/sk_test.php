@@ -27,7 +27,7 @@ function sk_pruefungen($netz = true)
     /* ---- Liegt eine Upgrade-Marke, und wie alt ist sie? ----
      *
      * ERGAENZT 0.9.23. Zu jeder Regel gehoert das Werkzeug, das sie findet
-     * (CLAUDE.md, Abschnitt 6). Die Marke sperrt Dienststart und
+     * (Hausregeln, Abschnitt 6). Die Marke sperrt Dienststart und
      * Oberflaeche; wer sie nicht sehen kann, sucht die Ursache woanders.
      * Im Regelfall liegt sie nicht - das ist deshalb die gruene Antwort.
      * Eine liegengebliebene Marke aus einer abgebrochenen Installation
@@ -55,21 +55,16 @@ function sk_pruefungen($netz = true)
     $zeilen[] = sk_pruefzeile(is_file($venv) ? 1 : 0, sk_t('TEST.F_VENV'),
         is_file($venv) ? $venv : sk_t('TEST.A_VENV_FEHLT'));
 
-    // Die Fassung des Python in der venv ist die entscheidende Huerde: myskoda
-    // verlangt ab 2.0.0 Python 3.13. Debian 12 liefert 3.11.
     $pyv = sk_python_fassung();
     $pyok = 0;
     if ($pyv !== '') {
         $teile = explode('.', $pyv);
-        $pyok = ((int) $teile[0] > 3 || ((int) $teile[0] === 3 && (int) $teile[1] >= 13)) ? 1 : 0;
+        $pyok = ((int) $teile[0] > 3 || ((int) $teile[0] === 3 && (int) $teile[1] >= 9)) ? 1 : 0;
     }
     $zeilen[] = sk_pruefzeile($pyv === '' ? 0 : $pyok, sk_t('TEST.F_PYTHON'),
         $pyv !== '' ? sk_e($pyv) . ($pyok ? '' : ' &mdash; ' . sk_t('TEST.A_PYTHON_ZU_ALT'))
                     : sk_t('TEST.A_PYTHON_UNBEKANNT'));
 
-    $fassung = sk_bibliothek_fassung();
-    $zeilen[] = sk_pruefzeile($fassung !== '' ? 1 : 0, sk_t('TEST.F_LIB'),
-        $fassung !== '' ? 'myskoda ' . sk_e($fassung) : sk_t('TEST.A_LIB_FEHLT'));
 
     $pid = sk_dienst_pid();
     /* Ein BEWUSST angehaltener Dienst ist eine gewollte Lage: grauer Punkt,
@@ -79,14 +74,46 @@ function sk_pruefungen($netz = true)
         $pid > 0 ? sk_t('TEST.A_DIENST_LAEUFT') . ' ' . $pid
                  : (sk_dienst_soll() ? sk_t('TEST.A_DIENST_SOLL_TOT') : sk_t('TEST.A_DIENST_GESTOPPT')));
 
-    $zeilen[] = sk_pruefzeile($z['email'] !== '' && strpos($z['email'], '@') !== false ? 1 : 0,
-        sk_t('TEST.F_KONTO'),
-        $z['email'] !== '' ? sk_e($z['email']) : sk_t('TEST.A_KONTO_FEHLT'));
-
-    // Ein Pruefknopf darf die FORM eines Geheimnisses beurteilen, nie seinen
-    // Wert anzeigen.
-    $zeilen[] = sk_pruefzeile($z['laenge'] > 0 ? 1 : 0, sk_t('TEST.F_PASSWORT'),
-        $z['laenge'] > 0 ? sprintf(sk_t('TEST.A_PASSWORT_DA'), $z['laenge']) : sk_t('TEST.A_PASSWORT_FEHLT'));
+    $zeilen[] = sk_pruefzeile($z['schluessel'] > 0 ? 1 : 0, sk_t('TEST.F_SCHLUESSEL'),
+        $z['schluessel'] > 0 ? sprintf(sk_t('TEST.A_SCHLUESSEL_DA'), $z['schluessel']) : sk_t('TEST.A_SCHLUESSEL_FEHLT'));
+    if ($z['email'] !== '' || $z['laenge'] > 0) {
+        $zeilen[] = sk_pruefzeile(-1, sk_t('TEST.F_ALTZUGANG'), sk_t('TEST.A_ALTZUGANG'));
+    }
+    $ablauf = sk_schluessel_ablauf();
+    if ($ablauf > 0) {
+        $tage = sk_schluessel_tage($ablauf);
+        $zeilen[] = sk_pruefzeile($tage > sk_schluessel_warntage() ? 1 : 0, sk_t('TEST.F_SCHL_ABLAUF'),
+            sprintf(sk_t($tage < 0 ? 'TEST.A_SCHL_ABGELAUFEN' : 'TEST.A_SCHL_ABLAUF'),
+                    sk_e(date('d.m.Y H:i', $ablauf)), $tage));
+    } else {
+        $zeilen[] = sk_pruefzeile(-1, sk_t('TEST.F_SCHL_ABLAUF'), sk_t('TEST.A_SCHL_UNBEKANNT'));
+    }
+    $vins = trim((string) $cfg['vins']);
+    $vorschlag = $vins === '' ? sk_vins_vorschlag() : '';
+    $zeilen[] = sk_pruefzeile($vins !== '' ? 1 : ($vorschlag !== '' ? -1 : 0), sk_t('TEST.F_VINS'),
+        $vins !== '' ? sprintf(sk_t('TEST.A_VINS'), count(explode(',', $vins)))
+                     : sk_t($vorschlag !== '' ? 'TEST.A_VINS_VORSCHLAG' : 'TEST.A_VINS_FEHLT'));
+    $kont = sk_kontingent_lesen();
+    $kz = array();
+    if (isset($kont['fahrzeuge']) && is_array($kont['fahrzeuge'])) {
+        foreach ($kont['fahrzeuge'] as $vin => $k) {
+            if (!is_array($k) || !isset($k['anfragen']) || !is_array($k['anfragen'])) {
+                continue;
+            }
+            $n = 0;
+            foreach ($k['anfragen'] as $t) {
+                if (is_numeric($t) && (int) $t > time() - 3600) {
+                    $n++;
+                }
+            }
+            $grenze = isset($k['grenze']) && is_numeric($k['grenze']) ? (int) $k['grenze'] : 20;
+            $sperre = isset($k['sperre_bis']) && is_numeric($k['sperre_bis']) && (int) $k['sperre_bis'] > time()
+                ? (int) $k['sperre_bis'] : 0;
+            $kz[] = sprintf(sk_t('TEST.A_KONTINGENT'), sk_e('...' . substr((string) $vin, -6)), $n, $grenze)
+                . ($sperre ? ' ' . sprintf(sk_t('TEST.A_KONTINGENT_SPERRE'), sk_e(date('H:i:s', $sperre))) : '');
+        }
+    }
+    $zeilen[] = sk_pruefzeile(-1, sk_t('TEST.F_KONTINGENT'), $kz ? implode('<br>', $kz) : sk_t('TEST.A_KONTINGENT_KEINS'));
 
     $rechte = is_file($p['zugang']) ? (fileperms($p['zugang']) & 0777) : -1;
     $zeilen[] = sk_pruefzeile(($rechte >= 0 && ($rechte & 0077) === 0) ? 1 : 0,
@@ -773,15 +800,6 @@ function sk_test_aktion($aktion)
          * fuehrte sie aus, und der Reiter Test bot sie nicht an - die
          * Standlueftung liess sich damit ueberhaupt nicht erproben, ohne
          * vorher die ganze Loxone-Anbindung zu bauen. */
-        case 'zieltemperatur':
-            $temp = isset($_POST['test_temp']) && is_string($_POST['test_temp'])
-                ? str_replace(',', '.', (string) $_POST['test_temp']) : '';
-            if (!preg_match('/^[0-9]{1,2}(\.[05])?$/', $temp)) {
-                return array(0, sk_t('TEST.M_TEMP_UNGUELTIG'));
-            }
-            return sk_befehl_absetzen(array('aktion' => 'zieltemperatur',
-                                            'fahrzeug' => $nr, 'temp' => $temp));
-
         case 'lueftung_start':
             return sk_befehl_absetzen(array('aktion' => 'lueftung_start', 'fahrzeug' => $nr));
 
@@ -801,15 +819,6 @@ function sk_test_aktion($aktion)
                 return array(0, sk_t('TEST.M_PROZENT_UNGUELTIG'));
             }
             return sk_befehl_absetzen(array('aktion' => 'ladegrenze', 'fahrzeug' => $nr, 'prozent' => (int) $p));
-
-        case 'scheibe_ein':
-            return sk_befehl_absetzen(array('aktion' => 'scheibe_ein', 'fahrzeug' => $nr));
-
-        case 'scheibe_aus':
-            return sk_befehl_absetzen(array('aktion' => 'scheibe_aus', 'fahrzeug' => $nr));
-
-        case 'wecken':
-            return sk_befehl_absetzen(array('aktion' => 'wecken', 'fahrzeug' => $nr));
 
         default:
             return array(0, sk_t('TEST.M_UNBEKANNT'));

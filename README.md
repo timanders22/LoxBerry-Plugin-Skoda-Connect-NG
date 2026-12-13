@@ -1,21 +1,38 @@
 # LoxBerry-Plugin: Skoda Connect
 
-Bindet **Skoda-Fahrzeuge** über das MySkoda-Konto an Loxone an: Ladezustand,
-Tankfüllstand, Reichweite, Kilometerstand, Verriegelung, Türen und Fenster,
-Klimatisierung, Standort, Warnleuchten sowie Inspektions- und
-Ölservice-Fristen. Auf Wunsch lassen sich Klimatisierung, Ladevorgang,
-Ladegrenze und Scheibenheizung schalten.
+Bindet **Skoda-Fahrzeuge** über die offizielle MySkoda Public API an Loxone an:
+Ladezustand, Tankfüllstand, Reichweite, Kilometerstand, Verriegelung, Türen
+und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
+Klimatisierung, Ladevorgang, Ladegrenze und Standlüftung schalten.
 
-> **Fassung 0.9.56 — ungeprüft.** Das Plugin wurde ohne Skoda-Konto und ohne
+> **Fassung 0.9.57 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
-> sind geprüft; ob die Anmeldung an der Skoda-Cloud gelingt, ob ein Fahrzeug
-> alle abgefragten Endpunkte beantwortet und ob die schreibenden Befehle die
-> erwartete Wirkung haben, ist es **nicht**. Am LoxBerry gemessen sind
+> sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
+> ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
+> die schreibenden Befehle die erwartete Wirkung haben, ist es **nicht**. Am LoxBerry gemessen sind
 > Installation, Oberfläche, Endpunkt, Dienststart und das Mithören fremder
 > Themen am Broker. Deshalb 0.9.x und nicht 1.0.0,
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.57
+
+**Umbau auf die MySkoda Public API – nach dem Update ist ein API-Schlüssel nötig.**
+
+- **Was sich ändert:** Skoda hat die Anmeldung mit Benutzername und Passwort, auf der die Bibliothek `myskoda` beruhte, im November 2026 abgeschaltet; seitdem kam kein Abruf mehr durch, und `myskoda` ist eingestellt. Das Plugin fragt jetzt über die offizielle **MySkoda Public API** ab (`public.api.connect.skoda-auto.cz`), mit einem API-Schlüssel und der Standardbibliothek von Python. `myskoda` wird nicht mehr installiert; verlangt ist nur noch **Python 3.9 oder neuer** statt 3.13.
+- **Was Sie tun müssen:** 1. In der MySkoda-App einen API-Schlüssel für das Fahrzeug anlegen. 2. Im Reiter *Einstellungen*, Abschnitt *Zugang*, den Schlüssel eintragen und die VIN(s) prüfen – die Schnittstelle nennt die Fahrzeuge eines Schlüssels nicht, deshalb stehen sie dort; vorgeschlagen werden die Fahrzeuge der bisherigen Zuordnung, sodass `fahrzeug1`, `fahrzeug2` … ihre Bedeutung behalten. 3. Speichern und den Dienst starten. Bis dahin bleibt der Dienst angehalten; Oberfläche, `postinstall.sh` und Protokoll sagen das ausdrücklich.
+- **Benutzername und Passwort** werden nicht mehr benutzt und nicht still gelöscht. Sie bleiben in `zugang.json`, bis Sie sie mit dem Haken „Benutzername und Passwort der früheren Anmeldung löschen“ entfernen; der Reiter *Test* zeigt, ob sie noch da sind. Die gemerkte Sitzung der alten Anmeldung (`sitzung.json`) entfernt der Dienst beim Start.
+- **Der API-Schlüssel** liegt in `zugang.json` (Rechte 0600), wird nie angezeigt (nur seine Länge), nie protokolliert und geht mit „Einstellungen sichern“ nur mit, wenn „Zugangsdaten mitsichern“ angehakt ist. Skoda nennt mit jeder Antwort das Ablaufdatum; es steht oben auf der Seite, im Reiter *Test* und über MQTT unter `skoda/status/schluessel_ablauf` (Unix-Zeit) und `skoda/status/schluessel_tage` (beide behalten). Ab 14 Tagen vor Ablauf warnt die Oberfläche, und das Protokoll meldet es einmal am Tag. Bei HTTP 401 nennen Protokoll und Oberfläche die Ursache (Schlüssel abgelaufen oder nicht angenommen) und den Weg: in der MySkoda-App einen neuen Schlüssel anlegen und eintragen; der Dienst fragt dann nicht weiter, bis ein neuer Schlüssel gespeichert ist.
+- **Kontingent:** Skoda erlaubt 20 Anfragen je Stunde und VIN, abgewiesene eingeschlossen. Ein Abruf ist jetzt **eine** Anfrage. Der Dienst zählt selbst mit, liest die Kopfzeilen `RateLimit-Remaining`/`RateLimit-Reset`, hält 4 Anfragen der Stunde für Befehle frei und wartet nach HTTP 429 die mit `Retry-After` genannte Zeit ab; gemeldet wird einmal je Wechsel. Der Abruftakt ist jetzt 300 bis 3600 Sekunden (ab Werk 300, also 12 Abrufe je Stunde); ein gespeicherter kürzerer Takt (bis 0.9.56 waren 60 Sekunden erlaubt) gilt als nicht gesetzt; Oberfläche und Dienst nehmen dann 300 Sekunden und sagen es – die Oberfläche beim ersten Öffnen nach dem Update, der Dienst beim Start im Protokoll. Die Felder „Stammdaten-Takt“ und „Wartungs-Takt“ entfallen, weil alles in einer Antwort kommt. Neu ist das flüchtige MQTT-Thema `skoda/fahrzeugN/kontingent` (freie Anfragen der Stunde).
+- **Entfallene Werte** (die Public API liefert sie nicht): Modell, Außentemperatur, Warnleuchten (Zahl und Text), Inspektion und Ölservice (Tage und km), Erreichbarkeit, Zündung. Die MQTT-Themen `fahrzeugN/modell`, `aussentemperatur`, `warnleuchten`, `warnleuchten_text`, `inspektion_tage`, `inspektion_km`, `oelservice_tage`, `oelservice_km`, `erreichbar`, `zuendung_an` gehen einmal je Dienststart als „-“ hinaus und danach nicht mehr. Am Endpunkt bleiben die Felder `AUSSEN`, `WARN`, `ERREICH`, `ZUEND`, `INSPTAGE`, `INSPKM`, `OELTAGE`, `OELKM` an ihrer Stelle und tragen immer „-“, damit bestehende Suchtexte in Loxone weiter passen. Die Vorlagen und Baustein-Listen im Reiter *Einbindung in Loxone* führen sie nicht mehr bzw. als „entfällt seit 0.9.57“; dort steht auch eine Tabelle aller entfallenen Werte und Befehle. Statt des Modells zeigt die Oberfläche den Namen, den Skoda für das Fahrzeug liefert.
+- **Befehle:** Klimatisierung ein (mit Temperatur) und aus, Laden starten und anhalten, Ladegrenze, Standlüftung ein und aus und der Sofortabruf gehen auf die entsprechenden Aufrufe der Public API. Die Ladegrenze nimmt Skoda nur von 50 bis 100 in Zehnerschritten an; andere Werte werden abgewiesen, nicht gerundet. **Entfallen** sind `zieltemperatur` (die Temperatur geht mit `klima_start`), `scheibe_ein`, `scheibe_aus` und `wecken`; sie werden mit `SET;OK=0;GRUND=ENTFALLEN` (HTTP 410) und einer Begründung abgewiesen. Ein Befehl, den das Fahrzeug laut Antwort nicht anbietet oder der eine S-PIN verlangt, wird ebenfalls mit Grund abgewiesen.
+- **Reiter *Test*:** Neu ist der Knopf „API-Schlüssel prüfen (echte Abfrage)“: je VIN eine echte Abfrage, mit Ergebnis, freien Anfragen der Stunde und Ablaufdatum. Die Zeilen zu Konto, Passwort und Bibliothek sind ersetzt durch Schlüssel, Ablauf, VINs, frühere Zugangsdaten und Kontingent.
+- **Ungeprüft:** Gebaut und geprüft gegen eine Nachbildung der Schnittstelle nach Skodas Beschreibung (OpenAPI), mit abgelaufenem Schlüssel, fehlender Berechtigung, 429 mit Wartezeit, Teilantworten und fehlenden Feldern. Nicht gemessen: ein echter Schlüssel, ein echtes Fahrzeug und das Gerät.
+
+- Gemeinsames Sprachmodul 1.5.1 (Beitrag von Liver64, AWM-Abfuhr PR #4): Ist das Plugin Sonos4Lox auf demselben LoxBerry installiert und sind dort Zonen eingerichtet, wird die Sonos-Zone (Sprachausgabe und weitere Ausgabeziele) aus einer Liste gewählt statt von Hand eingetippt. Ohne Sonos4Lox bleibt das Eingabefeld. Ein gespeicherter Zonenname, den Sonos4Lox nicht mehr kennt, bleibt erhalten und wählbar.
+- Interne Verweise in Kommentaren vereinheitlicht; am Verhalten ändert sich nichts.
+- In der Oberfläche fehlte an einzelnen Stellen das Leerzeichen zwischen zwei Angaben, weil PHP den Zeilenumbruch hinter `?>` verschluckt (etwa „Zustandaus“ statt „Zustand aus“); berichtigt.
 
 ## Neu in 0.9.55
 
@@ -1404,8 +1421,9 @@ die Schnittstelle umgestellt; die zugrunde liegende Bibliothek
 Repository den Vermerk *DEPRECATED*, ebenso die HomeAssistant-Einbindung
 darauf.
 
-Dieses Plugin ist **kein Update**, sondern ein Neubau auf der freien
-Nachfolgebibliothek [`myskoda`](https://github.com/skodaconnect/myskoda) —
+Dieses Plugin ist **kein Update**, sondern ein Neubau – bis 0.9.56 auf der
+freien Nachfolgebibliothek [`myskoda`](https://github.com/skodaconnect/myskoda),
+seit 0.9.57 auf der offiziellen MySkoda Public API. Der Neubau war
 genau die Umstellung, die in
 [Issue #5](https://github.com/mschlenstedt/LoxBerry-Plugin-SkodaConnect/issues/5)
 des alten Repositories gefordert war. Aus dem alten Plugin wurde **kein Code
@@ -1415,21 +1433,15 @@ es nicht mehr gibt.
 Der als Zwischenlösung empfohlene Umweg über eine HomeAssistant-Integration
 plus MQTT-Gateway entfällt damit.
 
-## Voraussetzung, die stolpern lässt: Python 3.13
+## Voraussetzung: Python 3.9 und ein API-Schlüssel
 
-`myskoda` verlangt ab Fassung 2.0.0 **Python 3.13 oder neuer**
-(`requires-python = ">=3.13.0"`).
+Seit 0.9.57 genügt **Python 3.9 oder neuer**; Debian 12 (3.11) und Debian 13
+(3.13) reichen. Bis 0.9.56 verlangte `myskoda` Python 3.13. Auf einem zu alten
+System bricht `postinstall.sh` mit einer benannten Meldung ab.
 
-| Debian | Python | Ergebnis |
-|---|---|---|
-| 12 (Bookworm) | 3.11 | **läuft nicht** |
-| 13 (Trixie) | 3.13 | läuft |
-
-Auch die letzte ältere `myskoda`-Fassung (1.2.3 vom Mai 2025) hilft auf
-Debian 12 nicht — sie verlangt 3.12. `postinstall.sh` bricht deshalb mit einer
-benannten Meldung ab, statt stillschweigend ein totes Plugin zu hinterlassen.
-
-**Vor dem Ausprobieren klären:** `python3 -V` auf dem LoxBerry.
+Den **API-Schlüssel** legt die MySkoda-App an. Skoda erlaubt die Public API
+für den eigenen Gebrauch, mit 20 Anfragen je Stunde und VIN; der Schlüssel
+läuft nach einer Frist ab und muss dann neu angelegt werden.
 
 ## Aufbau
 
@@ -1448,9 +1460,6 @@ in einer Warteschlange ab, die der Dienst im Sekundentakt abarbeitet.
 
 ## Weitere Voraussetzungen
 
-* **Internetverbindung bei der Installation.** `myskoda` wird von PyPI geholt
-  (festgenagelt auf 2.16.1; schlägt das fehl, wird die neueste genommen und das
-  ausdrücklich gemeldet).
 * **`python3-venv`.** Systemweites `pip3 install` scheitert auf Debian 12/13 an
   PEP 668 (`externally-managed-environment`); deshalb eine eigene venv unter
   `bin/plugins/skodaconnect/venv`.
@@ -1460,15 +1469,13 @@ in einer Warteschlange ab, die der Dienst im Sekundentakt abarbeitet.
 
 ## Zugangsdaten
 
-Es sind die Zugangsdaten des **MySkoda-Kontos** — dieselben wie in der
-MySkoda-App, nicht die eines Händlerportals. Sie liegen in
-`config/plugins/skodaconnect/zugang.json` mit den Rechten 0600, nicht in der
-Konfiguration, die die Oberfläche anzeigt, und nie in der Loxone-Projektdatei.
-
-Auf Wunsch merkt sich der Dienst nach der ersten Anmeldung einen
-Sitzungsschlüssel (ebenfalls 0600) und meldet sich damit an, statt jedes Mal
-das Passwort zu senden. Das schont die Anmeldeschnittstelle, die wiederholte
-Anmeldungen drosselt.
+Seit 0.9.57 ist es der **API-Schlüssel** der MySkoda Public API, angelegt in
+der MySkoda-App. Er liegt in `config/plugins/skodaconnect/zugang.json` mit den
+Rechten 0600, nicht in der Konfiguration, die die Oberfläche anzeigt, und nie
+in der Loxone-Projektdatei; er wird nie angezeigt und nie protokolliert und
+geht in der Kopfzeile `X-API-Key`, nie in der Adresse. Benutzername und
+Passwort aus früheren Fassungen bleiben liegen, bis sie mit dem eigenen
+Haken gelöscht werden; benutzt werden sie nicht mehr.
 
 Ein S-PIN-Feld gibt es **seit 0.9.11 nicht mehr**: Ver- und Entriegeln bietet
 dieses Plugin bewusst nicht an, und nur dafür verlangt MySkoda die S-PIN. Ein
@@ -1480,11 +1487,11 @@ vorhandener Wert wird beim nächsten Speichern mit entfernt.
 Abschnitt über 0.9.11 dreißig Zeilen weiter oben. Berichtigt mit 0.9.13.)*
 
 **Löschen** geht seit 0.9.2 über ein eigenes Häkchen im Reiter *Einstellungen*.
-Ein leer gelassenes Passwortfeld löscht bewusst **nichts** — sonst stünde
-irgendwann ein leeres Passwort in der Datei, ohne dass es jemand merkt. Genau
+Ein leer gelassenes Schlüsselfeld löscht bewusst **nichts** — sonst stünde
+irgendwann ein leerer Schlüssel in der Datei, ohne dass es jemand merkt. Genau
 diese Vorsicht machte den umgekehrten Weg vorher unmöglich. Gelöscht wird
 `zugang.json` **und** die Sicherung `config/plugins/skodaconnect.backup.zugang.json`
-— sonst hätte `postinstall.sh` das Passwort bei der nächsten Neuinstallation
+— sonst hätte `postinstall.sh` den Schlüssel bei der nächsten Neuinstallation
 wieder eingespielt. Beide Dateien werden vor dem Entfernen überschrieben.
 
 ## Endpunkte für Loxone
@@ -1496,9 +1503,9 @@ statt ihrer darf überall auch die Fahrgestellnummer stehen
 
 | Aufruf | Zweck |
 |---|---|
-| `?token=T&aktion=status&fahrzeug=N` | `SKODA;OK=..;SOC=..;TANK=..;REICHW=..;KM=..;VERR=..;TUEREN=..;FENSTER=..;KOFFER=..;HAUBE=..;LICHT=..;KLIMA=..;ZIELTEMP=..;AUSSEN=..;WARN=..;ERREICH=..;BEWEG=..;ZUEND=..;ZUHAUSE=..;HEIMENTF=..;EMPFEHLUNG=..;AUSFAELLE=..;ZAEHLER=..;ALTER=..` |
+| `?token=T&aktion=status&fahrzeug=N` | `SKODA;OK=..;SOC=..;TANK=..;REICHW=..;KM=..;VERR=..;TUEREN=..;FENSTER=..;KOFFER=..;HAUBE=..;LICHT=..;KLIMA=..;ZIELTEMP=..;AUSSEN=..;WARN=..;ERREICH=..;BEWEG=..;ZUEND=..;ZUHAUSE=..;HEIMENTF=..;EMPFEHLUNG=..;AUSFAELLE=..;ZAEHLER=..;ALTER=..` (seit 0.9.57 stehen `AUSSEN`, `WARN`, `ERREICH`, `ZUEND` immer auf „-“) |
 | `?token=T&aktion=laden&fahrzeug=N` | `LADEN;OK=..;SOC=..;LAEDT=..;LADEKW=..;TEMPO=..;RESTMIN=..;LADEGR=..;KABEL=..;REICHWBAT=..;ALTER=..` |
-| `?token=T&aktion=wartung&fahrzeug=N` | `WARTUNG;OK=..;INSPTAGE=..;INSPKM=..;OELTAGE=..;OELKM=..;KM=..;WARN=..;ALTER=..` |
+| `?token=T&aktion=wartung&fahrzeug=N` | `WARTUNG;OK=..;INSPTAGE=..;INSPKM=..;OELTAGE=..;OELKM=..;KM=..;WARN=..;ALTER=..` (seit 0.9.57 tragen nur `KM`, `OK`, `ALTER` Werte, die übrigen „-“) |
 | `?token=T&aktion=position&fahrzeug=N` | `POSITION;OK=..;BREITE=..;LAENGE=..;ZUHAUSE=..;HEIMENTF=..;ALTER=..`, dazu `ADRESSE;<Anschrift>` in einer zweiten Zeile |
 | `?token=T&aktion=ladungen&fahrzeug=N` | das Ladeprotokoll, eine Zeile je abgeschlossenem Vorgang |
 | `?token=T&selftest=1` | `SELFTEST;OK=1;TOKEN=OK` &mdash; prüft nur das Token, löst nichts aus |
@@ -1506,12 +1513,10 @@ statt ihrer darf überall auch die Fahrgestellnummer stehen
 | `?token=T&aktion=roh` | vollständiges Abbild als JSON |
 | `?token=T&aktion=klima_start&temp=21` | Klimatisierung starten |
 | `?token=T&aktion=klima_stop` | Klimatisierung anhalten |
-| `?token=T&aktion=zieltemperatur&temp=21` | Zieltemperatur setzen |
 | `?token=T&aktion=laden_start` / `laden_stop` | Ladevorgang starten/anhalten |
-| `?token=T&aktion=ladegrenze&prozent=80` | Ladegrenze setzen (50–100) |
-| `?token=T&aktion=scheibe_ein` / `scheibe_aus` | Scheibenheizung |
+| `?token=T&aktion=ladegrenze&prozent=80` | Ladegrenze setzen (50–100 in Zehnerschritten) |
 | `?token=T&aktion=lueftung_start` / `lueftung_stop` | Standlüftung |
-| `?token=T&aktion=wecken` | Weckruf (höchstens dreimal am Tag — so die Bibliothek `myskoda` in ihrem eigenen Quelltext: *Can be called maximum three times a day.*) |
+| `?token=T&aktion=zieltemperatur`, `scheibe_ein`, `scheibe_aus`, `wecken` | seit 0.9.57 entfallen: `SET;OK=0;GRUND=ENTFALLEN` (HTTP 410) |
 | `?token=T&aktion=abruf` | sofort abrufen statt auf den Takt zu warten |
 
 **Ein Strich als Wert** heißt: dieser Wert liegt nicht vor. Es wird bewusst
@@ -1557,8 +1562,8 @@ wegräumt:
   Plugin-Konfigordner, damit Einstellungen und Zugangsdaten ein Update
   überstehen; eine Neuinstallation legt liegengebliebene Zweitschriften nach
   `.alt` und spielt sie nicht ein. Beim Deinstallieren ist genau das
-  falsch: in `zugang.json` stehen Benutzername und Passwort des
-  MySkoda-Kontos. Wer das Plugin entfernt, erwartet nicht, dass seine
+  falsch: in `zugang.json` steht der API-Schlüssel (bei älteren
+  Installationen auch Benutzername und Passwort des MySkoda-Kontos). Wer das Plugin entfernt, erwartet nicht, dass seine
   Zugangsdaten liegen bleiben.
 * **Den laufenden Abrufdienst.** Er wurde mit `nohup` gestartet und hängt an
   keinem Elternprozess, den LoxBerry beenden würde — ohne dieses Skript liefe
@@ -1675,12 +1680,13 @@ wurden dabei ebenfalls beseitigt.
 
 Es sind keine persönlichen Daten im Plugin enthalten. Zugangsdaten und alle
 Einstellungen liegen ausschließlich in der lokalen Konfiguration. Verbindungen
-gibt es nur zur Skoda-Cloud und, bei der Installation, zu PyPI.
+gibt es nur zur MySkoda Public API und, bei der Installation, zu den
+Debian-Paketquellen.
 
 ## Lizenz
 
-MIT — siehe [LICENSE](LICENSE). Die Cloud-Anbindung nutzt
-[myskoda](https://github.com/skodaconnect/myskoda) (ebenfalls MIT). Das ist
-keine amtliche Skoda-Schnittstelle: Skoda kann sie ohne Ankündigung ändern,
-womit dieses Plugin unbrauchbar würde. Das Projekt ist weder mit Škoda Auto
+MIT — siehe [LICENSE](LICENSE). Seit 0.9.57 nutzt die Cloud-Anbindung die
+offizielle MySkoda Public API; bis 0.9.56 die Bibliothek
+[myskoda](https://github.com/skodaconnect/myskoda) (ebenfalls MIT). Umfang,
+Kontingent und Nutzungsbedingungen der Schnittstelle legt Skoda fest. Das Projekt ist weder mit Škoda Auto
 verbunden noch von dort unterstützt.

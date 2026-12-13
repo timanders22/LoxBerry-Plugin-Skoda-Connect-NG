@@ -17,7 +17,7 @@
 #
 # Ohne Marke ist es eine NEUINSTALLATION. Was eine fruehere Installation
 # hinterlassen hat - <ordner>.backup.skoda.json (Konfiguration mit
-# Aktionstoken), <ordner>.backup.zugang.json (MySkoda-Konto und Passwort),
+# Aktionstoken), <ordner>.backup.zugang.json (API-Schluessel, frueher Konto und Passwort),
 # data/plugins/<ordner>.rettung und config/plugins/<ordner>.lief_vorher -
 # geht nach <name>.alt, gemeldet mit genau einer <WARNING>. Dieselbe Liste
 # wie in postinstall.sh (I1); dort bleibt der Zweig als Rueckfall und findet

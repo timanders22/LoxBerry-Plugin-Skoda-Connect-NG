@@ -169,6 +169,7 @@ function sk_vorgaben()
 {
     return array(
         'intervall'      => 300,
+        'vins'           => '',
         'takt_stamm'     => 12,
         'takt_wartung'   => 24,
         'mqtt_ein'       => 0,
@@ -274,7 +275,8 @@ function sk_vorgaben()
 function sk_regeln()
 {
     return array(
-        'intervall'      => array('ganz', 60, 3600),
+        'intervall'      => array('ganz', 300, 3600),
+        'vins'           => array('text', '#^$|^[A-HJ-NPR-Z0-9]{17}(,[A-HJ-NPR-Z0-9]{17}){0,8}$#', 170),
         'takt_stamm'     => array('ganz', 1, 240),
         'takt_wartung'   => array('ganz', 1, 240),
         'mqtt_ein'       => array('schalt'),
@@ -1094,7 +1096,39 @@ function sk_zugang()
     return array(
         'email'       => isset($z['email']) ? (string) $z['email'] : '',
         'laenge'      => isset($z['passwort']) ? strlen((string) $z['passwort']) : 0,
+        'schluessel'  => isset($z['api_schluessel']) && is_string($z['api_schluessel'])
+                         ? strlen(trim($z['api_schluessel'])) : 0,
     );
+}
+
+/** API-Schluessel der MySkoda Public API: druckbare Zeichen ohne Leerzeichen. Das Format nennt Skoda nicht. */
+function sk_schluessel_pruefen($w)
+{
+    return is_string($w) && preg_match('/^[\x21-\x7E]{8,512}$/', $w) === 1;
+}
+
+/** Entfernt nur Benutzername und Passwort der frueheren Anmeldung (bis 0.9.56), aus Datei und Zweitschrift. */
+function sk_zugang_alt_loeschen()
+{
+    $p = sk_paths();
+    $ok = true;
+    foreach (array($p['zugang'], $p['zugang_sicherung']) as $f) {
+        if (!is_file($f)) {
+            continue;
+        }
+        $z = sk_json_lesen($f);
+        if (!array_key_exists('email', $z) && !array_key_exists('passwort', $z)) {
+            continue;
+        }
+        unset($z['email'], $z['passwort']);
+        clearstatcache(true, $f);
+        $laenge = (int) @filesize($f);
+        if ($laenge > 0) {
+            @file_put_contents($f, str_repeat('0', $laenge));
+        }
+        $ok = sk_json_schreiben($f, $z, 0600) && $ok;
+    }
+    return $ok;
 }
 
 /**
@@ -1111,7 +1145,7 @@ function sk_zugang()
  * auf der Platte und wanderte bei jedem Upgrade in eine Zweitschrift
  * daneben. Ein vorhandener Wert wird beim Speichern MIT ENTFERNT: der
  * neue Inhalt kennt den Schluessel nicht mehr. */
-function sk_zugang_speichern($email, $passwort)
+function sk_zugang_speichern($email, $passwort, $schluessel = null)
 {
     $p = sk_paths();
     if (!is_dir($p['configdir'])) {
@@ -1123,7 +1157,13 @@ function sk_zugang_speichern($email, $passwort)
         'passwort' => ($passwort !== null && $passwort !== '')
                       ? $passwort
                       : (isset($alt['passwort']) ? $alt['passwort'] : ''),
+        'api_schluessel' => ($schluessel !== null && $schluessel !== '')
+                      ? $schluessel
+                      : (isset($alt['api_schluessel']) ? $alt['api_schluessel'] : ''),
     );
+    if ($neu['email'] === '' && $neu['passwort'] === '') {
+        unset($neu['email'], $neu['passwort']);
+    }
     // Rechte VOR dem Inhalt, und ueber eine Nebendatei: hier steht ein
     // Passwort im Klartext, und "schreiben, dann chmod" laesst die Datei fuer
     // die Dauer des Schreibens mit den Vorgaben der umask stehen.
@@ -1522,20 +1562,6 @@ function sk_signal_test($cfg = null)
     return array($ok ? 'angenommen' : 'keine_antwort', $satz);
 }
 
-/** Fassung der Python-Bibliothek in der virtuellen Umgebung, oder ''. */
-function sk_bibliothek_fassung()
-{
-    $py = sk_paths()['bindir'] . '/venv/bin/python3';
-    if (!is_file($py)) {
-        return '';
-    }
-    $ausgabe = array();
-    @exec(escapeshellarg($py) . ' -c ' . escapeshellarg(
-        'import importlib.metadata as m; print(m.version("myskoda"))'
-    ) . ' 2>/dev/null', $ausgabe);
-    return trim(implode('', $ausgabe));
-}
-
 /** Fassung des Python in der virtuellen Umgebung, oder ''. */
 function sk_python_fassung()
 {
@@ -1590,16 +1616,51 @@ function sk_befehle()
     return array(
         'klima_start'    => array('TEST.K_KLIMA_EIN',   'SK_BEF.KLIMA_EIN',   'temp',    1),
         'klima_stop'     => array('TEST.K_KLIMA_AUS',   'SK_BEF.KLIMA_AUS',   '',        1),
-        'zieltemperatur' => array('TEST.K_ZIELTEMP',    'SK_BEF.ZIELTEMP',    'temp',    1),
         'laden_start'    => array('TEST.K_LADEN_EIN',   'SK_BEF.LADEN_EIN',   '',        1),
         'laden_stop'     => array('TEST.K_LADEN_AUS',   'SK_BEF.LADEN_AUS',   '',        1),
         'ladegrenze'     => array('TEST.K_LADEGRENZE',  'SK_BEF.LADEGRENZE',  'prozent', 1),
-        'scheibe_ein'    => array('TEST.K_SCHEIBE_EIN', 'SK_BEF.SCHEIBE_EIN', '',        1),
-        'scheibe_aus'    => array('TEST.K_SCHEIBE_AUS', 'SK_BEF.SCHEIBE_AUS', '',        1),
         'lueftung_start' => array('TEST.K_LUEFT_EIN',   'SK_BEF.LUEFT_EIN',   '',        1),
         'lueftung_stop'  => array('TEST.K_LUEFT_AUS',   'SK_BEF.LUEFT_AUS',   '',        1),
-        'wecken'         => array('TEST.K_WECKEN',      'SK_BEF.WECKEN',      '',        1),
         'abruf'          => array('TEST.K_ABRUF',       'SK_BEF.ABRUF',       '',        1),
+    );
+}
+
+/** Befehle bis 0.9.56, die die MySkoda Public API nicht anbietet: Aktion => (Knopf, Erklaerung, Grund). */
+function sk_befehle_entfallen()
+{
+    return array(
+        'zieltemperatur' => array('TEST.K_ZIELTEMP',    'SK_BEF.ZIELTEMP',    'LOX.ENTF_ZIELTEMP'),
+        'scheibe_ein'    => array('TEST.K_SCHEIBE_EIN', 'SK_BEF.SCHEIBE_EIN', 'LOX.ENTF_SCHEIBE'),
+        'scheibe_aus'    => array('TEST.K_SCHEIBE_AUS', 'SK_BEF.SCHEIBE_AUS', 'LOX.ENTF_SCHEIBE'),
+        'wecken'         => array('TEST.K_WECKEN',      'SK_BEF.WECKEN',      'LOX.ENTF_WECKEN'),
+    );
+}
+
+/** MQTT-Themen und Endpunktfelder bis 0.9.56, fuer die die MySkoda Public API keine Quelle hat. */
+function sk_entfallen_themen()
+{
+    return array(
+        'fahrzeugN/modell'            => 'SK_MQTT.MODELL',
+        'fahrzeugN/aussentemperatur'  => 'SK_MQTT.AUSSEN',
+        'fahrzeugN/warnleuchten'      => 'SK_MQTT.WARN',
+        'fahrzeugN/warnleuchten_text' => 'SK_MQTT.WARNTEXT',
+        'fahrzeugN/inspektion_tage'   => 'SK_MQTT.INSP_TAGE',
+        'fahrzeugN/inspektion_km'     => 'SK_MQTT.INSP_KM',
+        'fahrzeugN/oelservice_tage'   => 'SK_MQTT.OEL_TAGE',
+        'fahrzeugN/oelservice_km'     => 'SK_MQTT.OEL_KM',
+        'fahrzeugN/erreichbar'        => 'SK_MQTT.ERREICHBAR',
+        'fahrzeugN/zuendung_an'       => 'SK_MQTT.ZUENDUNG',
+    );
+}
+
+function sk_entfallen_felder()
+{
+    return array(
+        'status'  => array('AUSSEN' => 'SK_FELD.AUSSEN', 'WARN' => 'SK_FELD.WARN',
+                           'ERREICH' => 'SK_FELD.ERREICH', 'ZUEND' => 'SK_FELD.ZUEND'),
+        'wartung' => array('INSPTAGE' => 'SK_WFELD.INSPTAGE', 'INSPKM' => 'SK_WFELD.INSPKM',
+                           'OELTAGE' => 'SK_WFELD.OELTAGE', 'OELKM' => 'SK_WFELD.OELKM',
+                           'WARN' => 'SK_WFELD.WARN'),
     );
 }
 
@@ -1919,6 +1980,7 @@ function sk_mqtt_ohne_retain()
     return array(
         'ok', 'ts', 'zaehler', 'dienst',                                   // Lebenszeichen
         'ladeleistung_kw', 'ladetempo_kmh', 'restzeit_min', 'aussentemperatur', // Zeitbezug
+        'kontingent',
         'empfehlung',                                                      // aus fremdem Messwert
         /* Aussagen des Dienstes ueber sich selbst - nie (Regeln/07 Abschnitt
          * 3, Entscheidungen 18./19.09.2026; seit 0.9.24, messe_retain.sh R9) */
@@ -1961,6 +2023,8 @@ function sk_mqtt_themen()
         'status/dienst'               => 'SK_MQTT.S_DIENST',
         'status/fehler_folge'         => 'SK_MQTT.S_FOLGE',
         'status/fehlertext'           => 'SK_MQTT.S_TEXT',
+        'status/schluessel_ablauf'    => 'SK_MQTT.S_SCHL_ABLAUF',
+        'status/schluessel_tage'      => 'SK_MQTT.S_SCHL_TAGE',
         'empfehlung'                  => 'SK_MQTT.EMPFEHLUNG',
         /* Die beiden alten Themen bleiben: in bestehenden Anlagen liegen
          * virtuelle Eingaenge darauf. Sie wegzunehmen waere eine stille
@@ -1983,7 +2047,6 @@ function sk_mqtt_themen()
         'fahrzeugN/motorhaube_offen'  => 'SK_MQTT.HAUBE',
         'fahrzeugN/klima_an'          => 'SK_MQTT.KLIMA',
         'fahrzeugN/zieltemperatur'    => 'SK_MQTT.ZIELTEMP',
-        'fahrzeugN/aussentemperatur'  => 'SK_MQTT.AUSSEN',
         'fahrzeugN/scheibe_vorn'      => 'SK_MQTT.SCHEIBE_V',
         'fahrzeugN/scheibe_hinten'    => 'SK_MQTT.SCHEIBE_H',
         'fahrzeugN/laedt'             => 'SK_MQTT.LAEDT',
@@ -1993,14 +2056,7 @@ function sk_mqtt_themen()
         'fahrzeugN/kabel_verbunden'   => 'SK_MQTT.KABEL',
         'fahrzeugN/breite'            => 'SK_MQTT.BREITE',
         'fahrzeugN/laenge'            => 'SK_MQTT.LAENGE',
-        'fahrzeugN/warnleuchten'      => 'SK_MQTT.WARN',
-        'fahrzeugN/inspektion_tage'   => 'SK_MQTT.INSP_TAGE',
-        'fahrzeugN/inspektion_km'     => 'SK_MQTT.INSP_KM',
-        'fahrzeugN/oelservice_tage'   => 'SK_MQTT.OEL_TAGE',
-        'fahrzeugN/oelservice_km'     => 'SK_MQTT.OEL_KM',
-        'fahrzeugN/erreichbar'        => 'SK_MQTT.ERREICHBAR',
         'fahrzeugN/in_bewegung'       => 'SK_MQTT.BEWEGUNG',
-        'fahrzeugN/zuendung_an'       => 'SK_MQTT.ZUENDUNG',
         /* Ergaenzt mit 0.9.13. Die ersten beiden gibt der Lade-Endpunkt als
          * TEMPO und REICHWBAT aus; ueber MQTT waren sie nicht zu bekommen. */
         'fahrzeugN/ladetempo_kmh'     => 'SK_MQTT.LADETEMPO',
@@ -2015,16 +2071,15 @@ function sk_mqtt_themen()
         /* Nachtrag 4 (29.10.2026): Restminuten bis die Klimatisierung die Zieltemperatur erreicht
          * (fluechtig; -1 ohne Aussage, 0 erreicht). */
         'fahrzeugN/klima_restzeit_min' => 'SK_MQTT.KLIMA_RESTZEIT',
+        'fahrzeugN/kontingent'        => 'SK_MQTT.KONTINGENT',
         /* Das Lebenszeichen der Befehlsbruecke (nur mit "Befehle ueber MQTT annehmen"). */
         'status/befehle'              => 'SK_MQTT.STATUS_BEFEHLE',
         /* Texte. Sie werden nur gesendet, wenn sie etwas enthalten: eine
          * leere Nutzlast loescht mit Retain ein behaltenes Thema. */
-        'fahrzeugN/modell'            => 'SK_MQTT.MODELL',
         'fahrzeugN/kennzeichen'       => 'SK_MQTT.KENNZEICHEN',
         'fahrzeugN/ladezustand'       => 'SK_MQTT.LADEZUSTAND',
         'fahrzeugN/klima_zustand'     => 'SK_MQTT.KLIMAZUSTAND',
         'fahrzeugN/adresse'           => 'SK_MQTT.ADRESSE',
-        'fahrzeugN/warnleuchten_text' => 'SK_MQTT.WARNTEXT',
     );
 }
 
@@ -2134,11 +2189,7 @@ function sk_status_felder()
         'LICHT'     => array('',    'SK_FELD.LICHT',      0, 1),
         'KLIMA'     => array('',    'SK_FELD.KLIMA',      0, 1),
         'ZIELTEMP'  => array('&deg;C', 'SK_FELD.ZIELTEMP', 10, 30),
-        'AUSSEN'    => array('&deg;C', 'SK_FELD.AUSSEN',  -50, 60),
-        'WARN'      => array('',    'SK_FELD.WARN',       0, 50),
-        'ERREICH'   => array('',    'SK_FELD.ERREICH',    0, 1),
         'BEWEG'     => array('',    'SK_FELD.BEWEG',      0, 1),
-        'ZUEND'     => array('',    'SK_FELD.ZUEND',      0, 1),
         /* Angehaengt mit 0.9.13. Neue Felder duerfen ans ENDE: jeder Suchtext
          * traegt seinen eigenen Feldnamen (\i;NAME=\i\v), die Reihenfolge
          * spielt fuer bestehende virtuelle Eingaenge also keine Rolle. Wer
@@ -2187,17 +2238,8 @@ function sk_laden_felder()
 /** Die Werte des Wartungs-Endpunkts. */
 function sk_wartung_felder()
 {
-    /* Vier Werte duerfen NEGATIV sein, und das ist der Sinn der Sache: eine
-     * ueberfaellige Inspektion meldet Minustage und Minuskilometer. Eine
-     * Untergrenze von 0 haette daraus in Loxone eine 0 gemacht - also
-     * ausgerechnet die Meldung verschluckt, wegen der man hinsieht. */
     return array(
-        'INSPTAGE'  => array('d',   'SK_WFELD.INSPTAGE', -3650, 3650),
-        'INSPKM'    => array('km',  'SK_WFELD.INSPKM',   -100000, 1000000),
-        'OELTAGE'   => array('d',   'SK_WFELD.OELTAGE',  -3650, 3650),
-        'OELKM'     => array('km',  'SK_WFELD.OELKM',    -100000, 1000000),
         'KM'        => array('km',  'SK_WFELD.KM',        0, 2000000),
-        'WARN'      => array('',    'SK_WFELD.WARN',      0, 50),
         'ALTER'     => array('s',   'SK_WFELD.ALTER',     0, 999999),
         'OK'        => array('',    'SK_WFELD.OK',        0, 1),
     );
@@ -2374,18 +2416,8 @@ function sk_vorlage($nummer = 1, $art = 'status')
     }
     $adresse = 'http://' . $host . '/plugins/' . $p['plugin']
              . '/index.php?token=' . $token . '&aktion=' . $art . '&fahrzeug=' . $nummer;
-    /* Welle Bild 17 (0.9.33, Entwurf Welle 17 sk E17): die Wartungswerte holt der
-     * Dienst nur jeden takt_wartung-ten Durchgang (ab Werk 24 x 300 s). Ein
-     * Miniserver, der sie alle 300 s abfragt, bekommt 24-mal denselben Wert;
-     * Schritt 4 des Reiters sagte schon immer "3600 Sekunden genuegen", die
-     * Vorlage schrieb trotzdem 300. Jetzt wie VolkswagenID: Takt x takt_wartung.
-     * Die drei uebrigen Arten bleiben bei 300 s (Titel, Befehle, Suchtexte
-     * unveraendert - kein Neuimport noetig). */
-    $abfrage = '300';
-    if ($art === 'wartung') {
-        $sk_vcfg = sk_config();
-        $abfrage = (string) max(60, (int) $sk_vcfg['intervall'] * max(1, (int) $sk_vcfg['takt_wartung']));
-    }
+    /* Wartung traegt seit 0.9.57 nur Kilometerstand, Alter und OK; 3600 s genuegen. */
+    $abfrage = $art === 'wartung' ? '3600' : '300';
     return array(
         'skoda_fahrzeug' . $nummer . ($art === 'status' ? '' : '_' . $art) . '.xml',
         sk_xml_virtual_in_http(array(
@@ -2921,7 +2953,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
         'ansage_regeln' => sicherung_block(array_keys(ansage_regeln_vorgaben())) + array(
             'pruefen' => function ($w) { $g = ''; return ansage_regeln_wert($w, $g) === null ? sk_t('EINST.SICH_REGELN') : ''; },
             'wandeln' => function ($w) { $g = ''; return ansage_regeln_wert($w, $g); }),
-        'zugang' => sicherung_block(array('email', 'passwort')),
+        'zugang' => sicherung_block(array('email', 'passwort', 'api_schluessel')),
     );
     /* Jeder einfache Wert wird in der Normalform von sk_wert_pruefen() gespeichert (Zahl als Zahl, Text
      * ohne Rand), wie bis 0.9.45. */
@@ -2932,7 +2964,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
      * nicht; sie behalten den Wert dieser Anlage, und die Meldung nennt sie. Seit 0.9.46 ebenso empf_alter (seit
      * 0.9.15): eine Sicherung von 0.9.13 oder 0.9.14 wurde bis 0.9.45 deshalb als unvollstaendig abgewiesen
      * (gemessen 12.11.2026 mit Werkzeuge/sicherung_pruefstand.py an 0.9.45). */
-    foreach (array_merge(sk_ansage_neue_schluessel(), sk_neue_schluessel_0934(), array('empf_alter')) as $s) {
+    foreach (array_merge(sk_ansage_neue_schluessel(), sk_neue_schluessel_0934(), array('empf_alter', 'vins')) as $s) {
         if (!isset($schluessel[$s])) { $schluessel[$s] = array(); }
         $schluessel[$s]['fehlt'] = 'behalten';
     }
@@ -2940,7 +2972,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
         'kennzeichen' => 'skodaconnect',
         'hinweis' => 'Einstellungen des LoxBerry-Plugins Skoda Connect. Enthaelt das '
                    . 'Aktionstoken dieser Anlage'
-                   . ($mit_zugang ? ' UND die Zugangsdaten des MySkoda-Kontos' : '')
+                   . ($mit_zugang ? ' UND den API-Schluessel der MySkoda Public API' : '')
                    . ' - wie ein Passwort behandeln. Die Sprechtoken der Sprachausgabe sind nie enthalten.',
         /* Die Fassung im Kopf kommt wie bis 0.9.45 aus sk_fassung(): LoxBerry selbst (Plugin-Datenbank ueber
          * LBSystem::pluginversion()), sonst plugin.cfg - keine fuenfte Stelle neben den vier, die
@@ -3000,6 +3032,7 @@ function sk_sicherung_zugang_jetzt()
     return array(
         'email'    => isset($z['email']) ? (string) $z['email'] : '',
         'passwort' => isset($z['passwort']) ? (string) $z['passwort'] : '',
+        'api_schluessel' => isset($z['api_schluessel']) ? (string) $z['api_schluessel'] : '',
     );
 }
 
@@ -3026,6 +3059,14 @@ function sk_sicherung_zugang_lesen($w)
     $mangel = array();
     $email = null;
     $pw = null;
+    $schl = null;
+    if (array_key_exists('api_schluessel', $w)) {
+        if (!is_string($w['api_schluessel']) || ($w['api_schluessel'] !== '' && !sk_schluessel_pruefen($w['api_schluessel']))) {
+            $mangel[] = sprintf(sk_t('EINST.SICH_WERT'), 'zugang.api_schluessel');
+        } else {
+            $schl = $w['api_schluessel'];
+        }
+    }
     if (array_key_exists('email', $w)) {
         list($ok_e, $email) = sk_email_pruefen($w['email']);
         if (!$ok_e) {
@@ -3039,7 +3080,8 @@ function sk_sicherung_zugang_lesen($w)
             $pw = $w['passwort'];
         }
     }
-    return $mangel ? array(null, $mangel) : array(array('email' => $email, 'passwort' => $pw), array());
+    return $mangel ? array(null, $mangel)
+        : array(array('email' => $email, 'passwort' => $pw, 'api_schluessel' => $schl), array());
 }
 
 /**
@@ -3212,11 +3254,86 @@ function sk_neue_schluessel_0934()
                  'vorklima_min_soc', 'vorklima_nur_kabel');
 }
 
-/** Sind Zugangsdaten eingetragen? (E-Mail und Passwort.) */
+/** Kontingent und Schluesselablauf, wie Dienst und Schluesseltest sie in data/.../kontingent.json fuehren. */
+function sk_kontingent_lesen()
+{
+    $d = sk_json_lesen(sk_paths()['datadir'] . '/kontingent.json');
+    return is_array($d) ? $d : array();
+}
+
+function sk_schluessel_ablauf()
+{
+    $d = sk_kontingent_lesen();
+    $t = isset($d['schluessel_ablauf']) && is_numeric($d['schluessel_ablauf']) ? (int) $d['schluessel_ablauf'] : 0;
+    return $t > 0 ? $t : 0;
+}
+
+function sk_schluessel_tage($ablauf)
+{
+    return (int) floor(($ablauf - time()) / 86400);
+}
+
+function sk_schluessel_warntage()
+{
+    return 14;
+}
+
+/** Die VINs der bisherigen Zuordnung (zustand.json, Fassung bis 0.9.56), nach Fahrzeugnummer, als Vorschlag. */
+function sk_vins_vorschlag()
+{
+    $z = sk_zustand();
+    if (!isset($z['vin_nummern']) || !is_array($z['vin_nummern'])) {
+        return '';
+    }
+    $karte = array();
+    foreach ($z['vin_nummern'] as $vin => $nr) {
+        if (preg_match('/^[A-HJ-NPR-Z0-9]{17}$/', (string) $vin) && is_numeric($nr)) {
+            $karte[(string) $vin] = (int) $nr;
+        }
+    }
+    asort($karte);
+    return implode(',', array_slice(array_keys($karte), 0, 9));
+}
+
+/** Eine echte Abfrage je VIN ueber skoda.py --schluessel-test. Rueckgabe: array(Rueckgabewert, Zeilen). */
+function sk_schluessel_test()
+{
+    $p = sk_paths();
+    $py = $p['bindir'] . '/venv/bin/python3';
+    $skript = $p['bindir'] . '/skoda.py';
+    if (!is_file($py) || !is_file($skript)) {
+        return array(-1, array(array('ERGEBNIS' => 'nicht_moeglich',
+            'TEXT' => sprintf(sk_t('MELD.VENV_FEHLT'), $py, $skript))));
+    }
+    $aus = array();
+    $rc = 0;
+    @exec(escapeshellarg($py) . ' ' . escapeshellarg($skript) . ' --schluessel-test 2>/dev/null', $aus, $rc);
+    $zeilen = array();
+    foreach ($aus as $z) {
+        if (strpos($z, 'SCHLUESSELTEST;') !== 0) {
+            continue;
+        }
+        $felder = array();
+        foreach (explode(';', substr($z, 15)) as $teil) {
+            $kv = explode('=', $teil, 2);
+            if (count($kv) === 2) {
+                $felder[$kv[0]] = $kv[1];
+            }
+        }
+        $zeilen[] = $felder;
+    }
+    if (!$zeilen) {
+        $zeilen[] = array('ERGEBNIS' => 'keine_antwort', 'TEXT' => sk_t('TEST.A_SCHLTEST_LEER'));
+        $rc = $rc ? $rc : 1;
+    }
+    return array((int) $rc, $zeilen);
+}
+
+/** Ist ein API-Schluessel eingetragen? */
 function sk_zugang_da()
 {
     $z = sk_zugang();
-    return $z['email'] !== '' && $z['laenge'] > 0;
+    return $z['schluessel'] > 0;
 }
 
 /**
@@ -3503,6 +3620,11 @@ function sk_befehl_annehmen($aktion, array $param, $fahrzeug, $quelle)
         return array('ok' => 0, 'grund' => $grund, 'http' => $http, 'zeilen' => $zeilen,
                      'text' => isset($zeilen[1]) ? $zeilen[1] : '', 'art' => 'abgewiesen');
     };
+    $entfallen = sk_befehle_entfallen();
+    if (isset($entfallen[$aktion])) {
+        return $raus('ENTFALLEN', 410, array('SET;OK=0;GRUND=ENTFALLEN',
+            html_entity_decode(strip_tags(sk_t($entfallen[$aktion][2])), ENT_QUOTES, 'UTF-8')));
+    }
     $alle_befehle = sk_befehle();
     if (!isset($alle_befehle[$aktion])) {
         return $raus('UNBEKANNTE_AKTION', 400, array('FEHLER;OK=0;GRUND=UNBEKANNTE_AKTION',
@@ -3531,7 +3653,7 @@ function sk_befehl_annehmen($aktion, array $param, $fahrzeug, $quelle)
             count($alle), $alter)));
     }
     $befehl = array('aktion' => $aktion, 'fahrzeug' => $fahrzeug);
-    if ($aktion === 'klima_start' || $aktion === 'zieltemperatur') {
+    if ($aktion === 'klima_start') {
         if ($w('temp') === '') {
             return $raus('TEMP_FEHLT', 400, array('SET;OK=0;GRUND=TEMP_FEHLT',
                 'Der Parameter temp fehlt (Zieltemperatur in Grad Celsius).'));
@@ -3540,6 +3662,11 @@ function sk_befehl_annehmen($aktion, array $param, $fahrzeug, $quelle)
     } elseif ($aktion === 'ladegrenze') {
         if ($w('prozent') === '') {
             return $raus('PROZENT_FEHLT', 400, array('SET;OK=0;GRUND=PROZENT_FEHLT'));
+        }
+        $sk_pz = (int) $w('prozent');
+        if ($sk_pz < 50 || $sk_pz > 100 || $sk_pz % 10 !== 0) {
+            return $raus('PROZENT_UNZULAESSIG', 400, array('SET;OK=0;GRUND=PROZENT_UNZULAESSIG',
+                'Skoda nimmt die Ladegrenze nur von 50 bis 100 in Zehnerschritten an.'));
         }
         $befehl['prozent'] = (int) $w('prozent');
     }

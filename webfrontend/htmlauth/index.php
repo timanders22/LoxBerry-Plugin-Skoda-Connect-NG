@@ -117,6 +117,11 @@ if ($sk_upgrade) {
  * mit neuem Token gesetzt (gemessen, Oberflaechenbericht K1/K2). Jetzt steht
  * auf der Seite, was geschah; reist ueber die Einmalmeldung, wenn es bei einem
  * POST geschieht. */
+$sk_roh_takt = sk_json_lesen(sk_paths()['config']);
+$sk_roh_takt = isset($sk_roh_takt['intervall']) && is_int($sk_roh_takt['intervall']) ? $sk_roh_takt['intervall'] : 0;
+if ($sk_roh_takt > 0 && $sk_roh_takt < 300) {
+    sk_log_zeile('Gespeicherter Abruftakt ' . $sk_roh_takt . ' s liegt unter 300 s; es gelten 300 s.');
+}
 $sk_heil = sk_config_heilen();
 $sk_heilkasten = array();
 if ($sk_heil['aktion'] === 'zweitschrift') {
@@ -394,7 +399,7 @@ if ($sk_post && isset($_POST['speichern'])) {
     $sk_falsch = array();
     $sk_leer = array();
     $sk_regeln = sk_regeln();
-    $sk_zahlfelder = array('intervall', 'takt_stamm', 'takt_wartung', 'temp_min', 'temp_max',
+    $sk_zahlfelder = array('intervall', 'temp_min', 'temp_max',
                            'verlauf_tage', 'wartezeit', 'abstand_abruf', 'befehle_stunde',
                            'entprellung', 'heim_radius');
     foreach ($sk_zahlfelder as $sk_feld) {
@@ -432,7 +437,6 @@ if ($sk_post && isset($_POST['speichern'])) {
     }
 
     $sk_cfg['steuerung_ein'] = isset($_POST['steuerung_ein']) ? 1 : 0;
-    $sk_cfg['sitzung_merken'] = isset($_POST['sitzung_merken']) ? 1 : 0;
 
     // 0.9.40: beide Zahlen aus der Karte zusammen ins Feld Breitengrad kopiert ("50.123, 8.456") - hier aufteilen,
     // wenn Laengengrad leer ist oder schon die zweite Zahl traegt. Eine Kommazahl allein ("51,3") bleibt eine Zahl.
@@ -472,21 +476,33 @@ if ($sk_post && isset($_POST['speichern'])) {
      * STILL entfernt - o'brien@example.com wurde als obrien@example.com
      * gespeichert (gemessen F3) -, und ein Passwort mit 300 Zeichen wurde
      * angenommen, das die eigene Sicherung danach abwies (F8). */
-    $sk_email_roh = isset($_POST['email']) ? $_POST['email'] : '';
-    list($sk_ok_email, $sk_email) = sk_email_pruefen($sk_email_roh);
-    if (!$sk_ok_email) {
-        $sk_fehler[] = is_string($sk_email_roh) ? sk_t('EINST.FEHLER_EMAIL')
-                                               : sprintf(sk_t('EINST.FEHLER_LISTE'), sk_t('EINST.L_EMAIL'));
-        $sk_falsch[] = 'email';
+    $sk_schl = isset($_POST['api_schluessel']) ? $_POST['api_schluessel'] : '';
+    if (!is_string($sk_schl)) {
+        $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_LISTE'), sk_t('EINST.L_SCHLUESSEL'));
+        $sk_falsch[] = 'api_schluessel';
+        $sk_schl = '';
+    } else {
+        $sk_schl = trim($sk_schl);
+        if ($sk_schl !== '' && !sk_schluessel_pruefen($sk_schl)) {
+            $sk_fehler[] = sk_t('EINST.FEHLER_SCHLUESSEL');
+            $sk_falsch[] = 'api_schluessel';
+            $sk_schl = '';
+        }
     }
-    $sk_pw = isset($_POST['passwort']) ? $_POST['passwort'] : '';
-    if (!is_string($sk_pw)) {
-        $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_LISTE'), sk_t('EINST.L_PASSWORT'));
-        $sk_falsch[] = 'passwort';
-        $sk_pw = '';
-    } elseif (strlen($sk_pw) > sk_passwort_max()) {
-        $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_PW_LANG'), sk_passwort_max());
-        $sk_falsch[] = 'passwort';
+    $sk_vins_roh = isset($_POST['vins']) ? $_POST['vins'] : '';
+    if (!is_string($sk_vins_roh)) {
+        $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_LISTE'), sk_t('EINST.L_VINS'));
+        $sk_falsch[] = 'vins';
+    } else {
+        $sk_vins_teile = trim($sk_vins_roh) === '' ? array() : array_map('trim', explode(',', $sk_vins_roh));
+        $sk_vins = implode(',', $sk_vins_teile);
+        list($sk_ok_v, $sk_vins_rein) = sk_wert_pruefen('vins', $sk_vins);
+        if (!$sk_ok_v || count($sk_vins_teile) !== count(array_unique($sk_vins_teile))) {
+            $sk_fehler[] = sk_t('EINST.FEHLER_VINS');
+            $sk_falsch[] = 'vins';
+        } else {
+            $sk_cfg['vins'] = $sk_vins_rein;
+        }
     }
 
     /* Nr. 36 b (Stufe 2, seit 0.9.30): Sprachausgabe und Anlaesse. Jede Beanstandung verhindert
@@ -516,7 +532,7 @@ if ($sk_post && isset($_POST['speichern'])) {
         /* NICHTS gespeichert. Das Passwort und die Sprechtoken reisen nie mit
          * (ansage_x2_felder() nennt die Token nicht). */
         $sk_eingaben = sk_eingaben_sammeln('einst', array_merge($sk_zahlfelder,
-            array('heim_breite', 'heim_laenge', 'email', 'steuerung_ein', 'sitzung_merken'),
+            array('heim_breite', 'heim_laenge', 'vins', 'steuerung_ein'),
             $sk_anlass_felder, ansage_x2_felder(sk_ansage_opt()), ansage_regeln_x2_felder(), array('ansage_tafel_ein', 'ansage_tafel_namen', 'ansage_homepod_ein', 'ansage_homepod_geraet'), sk_ziele_x2_felder()), $sk_falsch);     // 0.9.39: Tafel und HomePod dazu
     } elseif (sk_config_speichern($sk_cfg)) {
         $sk_meldungen[] = sk_t('EINST.GESPEICHERT');
@@ -535,13 +551,26 @@ if ($sk_post && isset($_POST['speichern'])) {
                 $sk_fehler[] = sk_t('EINST.FEHLER_ZUGANG_LOESCHEN');
                 $sk_teil = true;
             }
-        } elseif (!sk_zugang_speichern($sk_email, $sk_pw)) {
-            $sk_fehler[] = sk_t('EINST.FEHLER_ZUGANG_SPEICHERN');
-            $sk_teil = true;
+        } else {
+            if (!sk_zugang_speichern(null, null, $sk_schl)) {
+                $sk_fehler[] = sk_t('EINST.FEHLER_ZUGANG_SPEICHERN');
+                $sk_teil = true;
+            } elseif ($sk_schl !== '') {
+                sk_log_zeile('API-Schluessel gespeichert.');
+            }
+            if (isset($_POST['alt_zugang_loeschen'])) {
+                if (sk_zugang_alt_loeschen()) {
+                    $sk_meldungen[] = sk_t('EINST.ALT_GELOESCHT');
+                    sk_log_zeile('Benutzername und Passwort der frueheren Anmeldung geloescht.');
+                } else {
+                    $sk_fehler[] = sk_t('EINST.FEHLER_ZUGANG_LOESCHEN');
+                    $sk_teil = true;
+                }
+            }
         }
         $sk_zg = sk_zugang();
-        if ($sk_zg['laenge'] > 0 && $sk_zg['email'] === '') {
-            $sk_warnungen[] = sk_t('EINST.WARN_PW_OHNE_KONTO');
+        if ($sk_zg['schluessel'] === 0) {
+            $sk_warnungen[] = sk_t('EINST.SCHLUESSEL_FEHLT');
         }
     } else {
         $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_SPEICHERN'), $sk_p['config']);
@@ -735,15 +764,12 @@ if ($sk_post && isset($_POST['dienst'])) {
     $sk_tab = 'tab-settings';
 }
 
-/* ---------------- Gemerkte Sitzung verwerfen ---------------- */
-if ($sk_post && isset($_POST['sitzung_verwerfen'])) {
-    $sk_datei = $sk_p['datadir'] . '/sitzung.json';
-    if (is_file($sk_datei) && @unlink($sk_datei)) {
-        $sk_meldungen[] = sk_t('EINST.SITZUNG_VERWORFEN');
-    } else {
-        $sk_meldungen[] = sk_t('EINST.SITZUNG_KEINE');
-    }
-    $sk_tab = 'tab-settings';
+/* ---------------- API-Schluessel pruefen (eine echte Abfrage je VIN) ---------------- */
+$sk_schltest = null;
+if ($sk_post && isset($_POST['schluessel_test'])) {
+    $sk_schltest = sk_schluessel_test();
+    sk_log_zeile('Reiter Test: API-Schluessel geprueft, Rueckgabewert ' . (int) $sk_schltest[0] . '.');
+    $sk_tab = 'tab-test';
 }
 
 /* ---------------- Neues Token ---------------- */
@@ -968,7 +994,8 @@ if ($sk_post && isset($_POST['sk_zurueck'])) {
              * Ein fehlendes Feld heisst "unveraendert" (null), ein leeres traegt nach Regel 3 den geltenden Wert. */
             $zg = isset($r['teile']['zugang']) && is_array($r['teile']['zugang']) ? $r['teile']['zugang'] : null;
             if ($zg !== null) {
-                if (sk_zugang_speichern($zg['email'], $zg['passwort'])) {
+                if (sk_zugang_speichern($zg['email'], $zg['passwort'],
+                        isset($zg['api_schluessel']) ? $zg['api_schluessel'] : null)) {
                     $h[] = sk_t('EINST.SICH_ZUGANG_UEBERNOMMEN');
                     sk_log_zeile('Zugangsdaten aus der Sicherung uebernommen.');
                 } else {
@@ -1056,7 +1083,8 @@ $sk_alter = sk_alter();
 $sk_pid = sk_dienst_pid();
 $sk_mqtt = sk_mqtt_zustand();
 $sk_pyv = sk_python_fassung();
-$sk_libv = sk_bibliothek_fassung();
+$sk_ablauf = sk_schluessel_ablauf();
+$sk_vins_vorschlag = trim((string) $sk_cfg['vins']) === '' ? sk_vins_vorschlag() : '';
 /* AUS EINEM BAUTEIL. Berichtigt 31.08.2026: hier stand der Rumpf von
  * sk_host() woertlich noch einmal, waehrend der Kommentar ueber jener
  * Funktion "an einer Stelle" verspricht. Die erzeugte Loxone-Vorlage benutzt
@@ -1249,7 +1277,8 @@ if ($sk_rahmen) {
   </div>
   <div class="sm-kachel"><?= sk_e(sk_t('ALLG.FAHRZEUGE')) ?>
     <b><?= count($sk_fahrzeuge) ?></b>
-    <span class="sm-hilfe"><?= $sk_libv !== '' ? 'myskoda ' . sk_e($sk_libv) : sk_e(sk_t('ALLG.LIB_FEHLT')) ?></span>
+    <span class="sm-hilfe"><?= $sk_ablauf > 0 ? sk_e(sprintf(sk_t('ALLG.SCHLUESSEL_BIS'), date('d.m.Y', $sk_ablauf)))
+        : sk_e(sk_t($sk_zg['schluessel'] > 0 ? 'ALLG.SCHLUESSEL_UNBEKANNT' : 'ALLG.SCHLUESSEL_FEHLT')) ?></span>
   </div>
   <!-- DIE KACHEL FRAGT BEIDES. Berichtigt 31.08.2026: sie haengte allein am
        Autostart des LoxBerry-Gateways. Bei ausgeschaltetem Haken des Plugins
@@ -1275,11 +1304,11 @@ if ($sk_rahmen) {
 
 <?php foreach ($sk_fahrzeuge as $sk_nr => $sk_fz) { ?>
 <div class="sm-hinweis">
-<b><?= sk_fz($sk_fz, 'modell', sk_e(sk_t('ALLG.OHNE_NAMEN'))) ?></b>
+<b><?= sk_fz($sk_fz, 'name', sk_fz($sk_fz, 'modell', sk_e(sk_t('ALLG.OHNE_NAMEN')))) ?></b>
 (<?= sk_e(sk_t('ALLG.FAHRZEUG')) ?> <?= sk_e($sk_nr) ?><?= sk_fz($sk_fz, 'kennzeichen') !== '' ? ', ' . sk_fz($sk_fz, 'kennzeichen') : '' ?>)
 &middot; <?= sk_e(sk_t('ALLG.SOC')) ?> <b><?= !isset($sk_fz['soc']) || $sk_fz['soc'] === null ? '&ndash;' : sk_e($sk_fz['soc']) . ' %' ?></b>
-&middot; <?= sk_e(sk_t('ALLG.REICHWEITE')) ?> <?= !isset($sk_fz['reichweite_km']) || $sk_fz['reichweite_km'] === null ? '&ndash;' : sk_e($sk_fz['reichweite_km']) . ' km' ?>
-&middot; <?= sk_e(sk_t('ALLG.KM')) ?> <?= !isset($sk_fz['kilometerstand']) || $sk_fz['kilometerstand'] === null ? '&ndash;' : sk_e($sk_fz['kilometerstand']) . ' km' ?>
+&middot; <?= sk_e(sk_t('ALLG.REICHWEITE')) ?> <?= !isset($sk_fz['reichweite_km']) || $sk_fz['reichweite_km'] === null ? '&ndash;' : sk_e($sk_fz['reichweite_km']) . ' km' ?>&#32;
+&middot; <?= sk_e(sk_t('ALLG.KM')) ?> <?= !isset($sk_fz['kilometerstand']) || $sk_fz['kilometerstand'] === null ? '&ndash;' : sk_e($sk_fz['kilometerstand']) . ' km' ?>&#32;
 &middot; <?= sk_e(sk_t('ALLG.VERRIEGELT')) ?>
 <?php if (!isset($sk_fz['verriegelt']) || $sk_fz['verriegelt'] === null) { ?>&ndash;<?php
       } elseif ($sk_fz['verriegelt']) { ?><span class="sm-an"><?= sk_e(sk_t('ALLG.JA')) ?></span><?php
@@ -1308,7 +1337,7 @@ if ($sk_rahmen) {
 <!-- Reiterleiste: echte Links, JavaScript faengt den Klick ab. So bleibt jeder
      Reiter verlinkbar, Eingaben in anderen Reitern gehen nicht verloren, und
      faellt das Skript aus, ist die Seite weiterhin bedienbar. -->
-<?php /* 0.9.43: ausgeschrieben statt als Schleife (CLAUDE.md 9 und 13, "Reiterleiste als Schleife") - gleiche Ausgabe. */ ?>
+<?php /* 0.9.43: ausgeschrieben statt als Schleife (Hausregeln 9 und 13, "Reiterleiste als Schleife") - gleiche Ausgabe. */ ?>
 <div class="sm-tabs">
 	<a class="sm-tab<?= $sk_tab === 'tab-settings' ? ' sm-active' : '' ?>" data-ziel="tab-settings" href="index.php?form=settings"><?= sk_e($sk_reiter['settings']) ?></a>
 	<a class="sm-tab<?= $sk_tab === 'tab-mqtt' ? ' sm-active' : '' ?>" data-ziel="tab-mqtt" href="index.php?form=mqtt"><?= sk_e($sk_reiter['mqtt']) ?></a>
@@ -1321,8 +1350,16 @@ if ($sk_rahmen) {
 <div class="sm-seite<?= $sk_tab === 'tab-settings' ? ' sm-active' : '' ?>" id="tab-settings">
 <div class="sm-hinweis"><?= sk_t('EINST.WAS_IST_DAS') ?></div>
 
-<?php if ($sk_pyv !== '' && version_compare($sk_pyv, '3.13.0', '<')) { ?>
+<?php if ($sk_pyv !== '' && version_compare($sk_pyv, '3.9.0', '<')) { ?>
 <div class="sm-fehler"><?= sk_t('EINST.PYTHON_ZU_ALT') ?></div>
+<?php } ?>
+<?php if ($sk_zg['schluessel'] === 0) { ?>
+<div class="sm-fehler"><?= sk_t('EINST.UMSTELLUNG_0957') ?></div>
+<?php } elseif ($sk_ablauf > 0 && sk_schluessel_tage($sk_ablauf) <= sk_schluessel_warntage()) { ?>
+<div class="sm-warnung"><?= sk_e(sprintf(sk_t('EINST.SCHLUESSEL_LAEUFT_AB'), date('d.m.Y H:i', $sk_ablauf), sk_schluessel_tage($sk_ablauf))) ?></div>
+<?php } ?>
+<?php if ($sk_roh_takt > 0 && $sk_roh_takt < 300) { ?>
+<div class="sm-warnung"><?= sk_e(sprintf(sk_t('EINST.TAKT_ANGEHOBEN'), $sk_roh_takt)) ?></div>
 <?php } ?>
 
 <h2><?= sk_e(sk_t('EINST.H_DIENST')) ?></h2>
@@ -1347,11 +1384,6 @@ if ($sk_rahmen) {
     <input data-role="none" type="hidden" name="activetab" value="tab-settings">
     <button data-role="none" class="sm-btn sm-b-aktion" type="submit" name="dienst" value="stop"><?= sk_e(sk_t('EINST.K_STOPP')) ?></button>
   </form>
-  <form action="index.php" method="post">
-    <?= sk_formfeld() ?>
-    <input data-role="none" type="hidden" name="activetab" value="tab-settings">
-    <button data-role="none" class="sm-btn sm-b-aktion" type="submit" name="sitzung_verwerfen" value="1"><?= sk_e(sk_t('EINST.K_SITZUNG')) ?></button>
-  </form>
 </div>
 
 <form action="index.php" method="post" autocomplete="off">
@@ -1362,23 +1394,28 @@ if ($sk_rahmen) {
 <h2><?= sk_e(sk_t('EINST.H_KONTO')) ?></h2>
 <div class="sm-warnung"><?= sk_t('EINST.KONTO_ERKLAERUNG') ?></div>
 <div class="sm-feld">
-  <label for="email"><?= sk_e(sk_t('EINST.L_EMAIL')) ?></label>
-  <input data-role="none" type="text" id="email" name="email" value="<?= sk_e(sk_fw('einst', 'email', $sk_zg['email'])) ?>"<?= sk_fm('email') ?> placeholder="name@example.com">
-  <div class="sm-hilfe"><?= sk_t('EINST.H_EMAIL') ?></div>
+  <label for="api_schluessel"><?= sk_e(sk_t('EINST.L_SCHLUESSEL')) ?></label>
+  <input data-role="none" type="password" id="api_schluessel" name="api_schluessel" value=""<?= sk_fm('api_schluessel') ?> placeholder="<?= $sk_zg['schluessel'] > 0 ? sk_e(sprintf(sk_t('EINST.SCHLUESSEL_GESETZT'), $sk_zg['schluessel'])) : sk_e(sk_t('EINST.SCHLUESSEL_LEER')) ?>">
+  <div class="sm-hilfe"><?= sk_t('EINST.H_SCHLUESSEL') ?></div>
 </div>
 <div class="sm-feld">
-  <label for="passwort"><?= sk_e(sk_t('EINST.L_PASSWORT')) ?></label>
-  <input data-role="none" type="password" id="passwort" name="passwort" value=""<?= sk_fm('passwort') ?> placeholder="<?= $sk_zg['laenge'] > 0 ? sk_e(sprintf(sk_t('EINST.PW_GESETZT'), $sk_zg['laenge'])) : sk_e(sk_t('EINST.PW_LEER')) ?>">
-  <div class="sm-hilfe"><?= sk_t('EINST.H_PASSWORT') ?></div>
-</div>
-<div class="sm-feld">
-  <label style="display:inline-flex;align-items:center;gap:8px;">
-    <input data-role="none" type="checkbox" name="sitzung_merken" value="1" <?= sk_fh('einst', 'sitzung_merken', !empty($sk_cfg['sitzung_merken'])) ? 'checked' : '' ?>>
-    <?= sk_e(sk_t('EINST.L_SITZUNG_MERKEN')) ?>
-  </label>
-  <div class="sm-hilfe"><?= sk_t('EINST.H_SITZUNG_MERKEN') ?></div>
+  <label for="vins"><?= sk_e(sk_t('EINST.L_VINS')) ?></label>
+  <input data-role="none" type="text" id="vins" name="vins" value="<?= sk_e(sk_fw('einst', 'vins', trim((string) $sk_cfg['vins']) !== '' ? (string) $sk_cfg['vins'] : $sk_vins_vorschlag)) ?>"<?= sk_fm('vins') ?> placeholder="TMBJJ7NX0R1234567">
+  <div class="sm-hilfe"><?= sk_t('EINST.H_VINS') ?></div>
+<?php if ($sk_vins_vorschlag !== '') { ?>
+  <div class="sm-warnung"><?= sk_t('EINST.VINS_VORSCHLAG') ?></div>
+<?php } ?>
 </div>
 <?php if ($sk_zg['email'] !== '' || $sk_zg['laenge'] > 0) { ?>
+<div class="sm-feld">
+  <div class="sm-hinweis"><?= sk_t('EINST.ALT_ZUGANG') ?></div>
+  <label style="display:inline-flex;align-items:center;gap:8px;">
+    <input data-role="none" type="checkbox" name="alt_zugang_loeschen" value="1">
+    <?= sk_e(sk_t('EINST.L_ALT_LOESCHEN')) ?>
+  </label>
+</div>
+<?php } ?>
+<?php if ($sk_zg['email'] !== '' || $sk_zg['laenge'] > 0 || $sk_zg['schluessel'] > 0) { ?>
 <div class="sm-feld">
   <label style="display:inline-flex;align-items:center;gap:8px;">
     <input data-role="none" type="checkbox" name="zugang_loeschen" value="1">
@@ -1394,16 +1431,6 @@ if ($sk_rahmen) {
   <label for="intervall"><?= sk_e(sk_t('EINST.L_INTERVALL')) ?></label>
   <input data-role="none" type="<?= sk_ftyp('intervall') ?>" id="intervall" name="intervall" value="<?= sk_e(sk_fw('einst', 'intervall', (int) $sk_cfg['intervall'])) ?>"<?= sk_fm('intervall') ?> min="<?= (int) $sk_regeln_anz['intervall'][1] ?>" max="<?= (int) $sk_regeln_anz['intervall'][2] ?>">
   <div class="sm-hilfe"><?= sk_t('EINST.H_INTERVALL') ?></div>
-</div>
-<div class="sm-feld">
-  <label for="takt_stamm"><?= sk_e(sk_t('EINST.L_TAKT_STAMM')) ?></label>
-  <input data-role="none" type="<?= sk_ftyp('takt_stamm') ?>" id="takt_stamm" name="takt_stamm" value="<?= sk_e(sk_fw('einst', 'takt_stamm', (int) $sk_cfg['takt_stamm'])) ?>"<?= sk_fm('takt_stamm') ?> min="<?= (int) $sk_regeln_anz['takt_stamm'][1] ?>" max="<?= (int) $sk_regeln_anz['takt_stamm'][2] ?>">
-  <div class="sm-hilfe"><?= sk_t('EINST.H_TAKT_STAMM') ?></div>
-</div>
-<div class="sm-feld">
-  <label for="takt_wartung"><?= sk_e(sk_t('EINST.L_TAKT_WARTUNG')) ?></label>
-  <input data-role="none" type="<?= sk_ftyp('takt_wartung') ?>" id="takt_wartung" name="takt_wartung" value="<?= sk_e(sk_fw('einst', 'takt_wartung', (int) $sk_cfg['takt_wartung'])) ?>"<?= sk_fm('takt_wartung') ?> min="<?= (int) $sk_regeln_anz['takt_wartung'][1] ?>" max="<?= (int) $sk_regeln_anz['takt_wartung'][2] ?>">
-  <div class="sm-hilfe"><?= sk_t('EINST.H_TAKT_WARTUNG') ?></div>
 </div>
 <div class="sm-feld">
   <label for="verlauf_tage"><?= sk_e(sk_t('EINST.L_VERLAUF_TAGE')) ?></label>
@@ -1514,7 +1541,7 @@ if ($sk_rahmen) {
     <th><?= sk_e(sk_t('EINST.T_ANTRIEB')) ?></th><th><?= sk_e(sk_t('EINST.T_BATTERIE')) ?></th>
     <th><?= sk_e(sk_t('EINST.T_SOFTWARE')) ?></th></tr>
 <?php foreach ($sk_fahrzeuge as $sk_nr => $sk_fz) { ?>
-<tr><td><?= sk_e($sk_nr) ?></td><td><?= sk_fz($sk_fz, 'modell', '&mdash;') ?></td>
+<tr><td><?= sk_e($sk_nr) ?></td><td><?= sk_fz($sk_fz, 'name', sk_fz($sk_fz, 'modell', '&mdash;')) ?></td>
     <td><?= sk_fz($sk_fz, 'kennzeichen', '&mdash;') ?></td>
     <td><span class="sm-mono"><?= sk_fz($sk_fz, 'vin', '&mdash;') ?></span></td>
     <td><?= sk_fz($sk_fz, 'motorart', '&mdash;') ?></td>
@@ -2035,7 +2062,7 @@ if (($sk_cfg['empf_thema'] !== '' || !empty($sk_cfg['abfahrt_ein']))
 <table class="sm-tbl">
 <tr><th><?= sk_e(sk_t('ALLG.FAHRZEUG')) ?></th><th><?= sk_e(sk_t('EINST.T_MODELL')) ?></th><th><?= sk_e(sk_t('LOX.T_ADRESSE')) ?></th></tr>
 <?php foreach ($sk_fahrzeuge as $sk_nr => $sk_fz) { ?>
-<tr><td><?= sk_e($sk_nr) ?></td><td><?= sk_fz($sk_fz, 'modell', '&mdash;') ?></td>
+<tr><td><?= sk_e($sk_nr) ?></td><td><?= sk_fz($sk_fz, 'name', sk_fz($sk_fz, 'modell', '&mdash;')) ?></td>
     <td><span class="sm-mono"><?= sk_e($sk_basis) ?>?token=<?= sk_e($sk_token) ?>&amp;aktion=status&amp;fahrzeug=<?= sk_e($sk_nr) ?></span></td></tr>
 <?php } ?>
 </table>
@@ -2053,8 +2080,8 @@ if (($sk_cfg['empf_thema'] !== '' || !empty($sk_cfg['abfahrt_ein']))
 $sk_liste = $sk_fahrzeuge ? array_keys($sk_fahrzeuge) : array(1);
 foreach ($sk_liste as $sk_n) { ?>
     <option value="<?= (int) $sk_n ?>"><?= sk_e(sk_t('ALLG.FAHRZEUG')) ?> <?= (int) $sk_n ?><?=
-        isset($sk_fahrzeuge[$sk_n]['modell']) && $sk_fahrzeuge[$sk_n]['modell'] !== ''
-            ? ' - ' . sk_e($sk_fahrzeuge[$sk_n]['modell']) : '' ?></option>
+        sk_fz($sk_fahrzeuge[$sk_n] ?? array(), 'name') !== ''
+            ? ' - ' . sk_fz($sk_fahrzeuge[$sk_n], 'name') : '' ?></option>
 <?php } ?>
   </select>
 </div>
@@ -2134,6 +2161,22 @@ foreach ($sk_liste as $sk_n) { ?>
 </table>
 <p class="sm-hilfe"><?= sk_t('LOX.VA_HINWEIS') ?></p>
 <div class="sm-warnung"><?= sk_t('LOX.S5_WARNUNG') ?></div>
+</div>
+
+<div class="sm-step"><b><?= sk_e(sk_t('LOX.H_ENTFALLEN')) ?></b><br>
+<?= sk_t('LOX.ENTFALLEN_TEXT') ?>
+<table class="sm-tbl">
+<tr><th><?= sk_e(sk_t('LOX.T_BEFEHL')) ?></th><th><?= sk_e(sk_t('LOX.T_BEDEUTUNG')) ?></th><th><?= sk_e(sk_t('LOX.T_ENTF_WIE')) ?></th></tr>
+<?php foreach (sk_entfallen_themen() as $sk_thema => $sk_schluessel) { ?>
+<tr><td><span class="sm-mono"><?= sk_e($sk_cfg['mqtt_topic'] . '/' . $sk_thema) ?></span></td><td><?= sk_t($sk_schluessel) ?></td><td><?= sk_e(sk_t('LOX.ENTF_MQTT')) ?></td></tr>
+<?php } ?>
+<?php foreach (sk_entfallen_felder() as $sk_art => $sk_felder) { foreach ($sk_felder as $sk_feld => $sk_schluessel) { ?>
+<tr><td><span class="sm-mono">aktion=<?= sk_e($sk_art) ?>: <?= sk_e($sk_feld) ?>=</span></td><td><?= sk_t($sk_schluessel) ?></td><td><?= sk_e(sk_t('LOX.ENTF_FELD')) ?></td></tr>
+<?php } } ?>
+<?php foreach (sk_befehle_entfallen() as $sk_aktion => $sk_b) { ?>
+<tr><td><span class="sm-mono">aktion=<?= sk_e($sk_aktion) ?></span> (<?= sk_e(sk_t($sk_b[0])) ?>)</td><td><?= sk_t($sk_b[1]) ?></td><td><?= sk_t($sk_b[2]) ?></td></tr>
+<?php } ?>
+</table>
 </div>
 
 <div class="sm-step"><b><?= sk_e(sk_t('LOX.S6_TITEL')) ?></b><br>
@@ -2364,6 +2407,15 @@ function sk_bausteinliste($nr = 1)
             'BAUSTEIN.SEITE4_H6',
         )),
     );
+    $sk_tot = array();
+    foreach (sk_entfallen_felder() as $sk_art => $sk_ff) {
+        foreach (array_keys($sk_ff) as $sk_f) {
+            $sk_tot[] = sk_eingangsname($sk_f, $sk_art, $nr);
+        }
+    }
+    foreach (array_keys(sk_befehle_entfallen()) as $sk_a) {
+        $sk_tot[] = 'SKODA_' . $nr . '_' . strtoupper($sk_a);
+    }
     $aus = array();
     foreach ($seiten as $sk_s) {
         $sk_zeilen = array();
@@ -2371,7 +2423,7 @@ function sk_bausteinliste($nr = 1)
             $sk_c = array_pad(explode(' | ', $sk_z[0], 4), 4, '');
             if (isset($sk_z[1])) {
                 $sk_c[0] = str_replace('Skoda 1', 'Skoda ' . $nr, $sk_c[0]);
-                $sk_c[1] = $sk_z[1];
+                $sk_c[1] = $sk_z[1] . (in_array($sk_z[1], $sk_tot, true) ? ' (' . sk_t('LOX.ENTF_KURZ') . ')' : '');
             }
             $sk_zeilen[] = array_merge(array($sk_i + 1), $sk_c);
         }
@@ -2476,7 +2528,28 @@ foreach (sk_bausteinliste($sk_bnr) as $sk_bs) { ?>
     <button data-role="none" class="sm-btn sm-b-technik" type="submit" name="selbsttest" value="1"><?= sk_e(sk_t('TEST.K_SELBSTTEST')) ?></button>
   </form>
   <a class="sm-btn sm-b-technik" href="<?= sk_e($sk_basis) ?>?token=<?= sk_e($sk_token) ?>&amp;aktion=roh" target="_blank"><?= sk_e(sk_t('TEST.K_ROH')) ?></a>
+  <form action="index.php" method="post">
+    <?= sk_formfeld() ?>
+    <input data-role="none" type="hidden" name="activetab" value="tab-test">
+    <button data-role="none" class="sm-btn sm-b-technik" type="submit" name="schluessel_test" value="1"><?= sk_e(sk_t('TEST.K_SCHLTEST')) ?></button>
+  </form>
 </div>
+<p class="sm-hilfe"><?= sk_t('TEST.SCHLTEST_TEXT') ?></p>
+<?php if ($sk_schltest !== null) { ?>
+<table class="sm-tbl">
+<tr><th>&nbsp;</th><th>VIN</th><th>HTTP</th><th><?= sk_e(sk_t('TEST.T_SCHL_FREI')) ?></th><th><?= sk_e(sk_t('TEST.F_SCHL_ABLAUF')) ?></th><th><?= sk_e(sk_t('TEST.T_BEFUND')) ?></th></tr>
+<?php foreach ($sk_schltest[1] as $sk_sz) {
+    $sk_sw = function ($k) use ($sk_sz) { return isset($sk_sz[$k]) ? (string) $sk_sz[$k] : ''; };
+    $sk_abl = (int) $sk_sw('ABLAUF'); ?>
+<tr><td style="text-align:center;"><?= $sk_sw('ERGEBNIS') === 'ok' ? '<span class="sm-an">&#10004;</span>' : '<span class="sm-aus">&#10008;</span>' ?></td>
+    <td><span class="sm-mono"><?= sk_e($sk_sw('VIN')) ?></span></td>
+    <td><?= sk_e($sk_sw('HTTP')) ?></td>
+    <td><?= $sk_sw('GRENZE') !== '' ? sk_e($sk_sw('REST') . ' / ' . $sk_sw('GRENZE')) : '&ndash;' ?></td>
+    <td><?= $sk_abl > 0 ? sk_e(date('d.m.Y H:i', $sk_abl)) : '&ndash;' ?></td>
+    <td><?= sk_e($sk_sw('TEXT')) ?></td></tr>
+<?php } ?>
+</table>
+<?php } ?>
 <?php if ($sk_testausgabe !== '') { ?>
 <div class="sm-pre"><?= sk_e($sk_testausgabe) ?></div>
 <?php } ?>

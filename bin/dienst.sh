@@ -280,7 +280,7 @@ sperre_nehmen() {
 #
 # Warum ueberhaupt: postinstall.sh legt den Sollmerker und die Zugangsdaten
 # zurueck (Z. 105-141) und holt den Dienst erst Minuten spaeter zurueck
-# (Z. 363) - dazwischen laedt pip die Bibliothek myskoda. Der Minutentakt
+# (Z. 363) - dazwischen laedt pip die Pakete der Umgebung. Der Minutentakt
 # fand in dieser Zeit einen Sollmerker ohne laufenden Dienst und startete
 # ihn gegen die halb eingerichtete Umgebung. Am 18.09.2026 in WSL gemessen
 # (Pruefung-Skoda-Connect-NG-0.9.23/messe_luecke.sh, Fall 3: ein Dienst,
@@ -325,7 +325,7 @@ upgrade_laeuft() {
     [ $((sk_jetzt - sk_dann)) -lt 3600 ]
 }
 
-# Stehen Benutzername UND Passwort in der Zugangsdatei? NEU IN 0.9.21.
+# Steht ein API-Schluessel in der Zugangsdatei? (Bis 0.9.56: Benutzername und Passwort.)
 #
 # Bis 0.9.20 fragte starten() nur, ob die Datei EXISTIERT. postinstall.sh
 # legt sie bei jeder Neuinstallation als "{}" an - die Pruefung war damit
@@ -350,7 +350,7 @@ def lesen(pfad):
 z = lesen(sys.argv[1])
 if z is None:
     z = lesen(sys.argv[2]) or {}
-ok = str(z.get("email") or "").strip() != "" and str(z.get("passwort") or "") != ""
+ok = str(z.get("api_schluessel") or "").strip() != ""
 sys.exit(0 if ok else 1)' "$PCONFIG/zugang.json" "$LBHOMEDIR/config/plugins/$PNAME.backup.zugang.json" 2>/dev/null
 }
 
@@ -389,9 +389,10 @@ starten() {
     fi
     if ! zugang_vollstaendig; then
         rm -f "$SOLL"
-        echo "FEHLER: Es sind keine vollstaendigen Zugangsdaten hinterlegt ($PCONFIG/zugang.json)."
-        echo "        Erst im Reiter Einstellungen Benutzername und Passwort des MySkoda-Kontos"
-        echo "        eintragen und speichern. Der Dienst bleibt angehalten; der Waechter holt ihn nicht zurueck."
+        echo "FEHLER: Es ist kein API-Schluessel hinterlegt ($PCONFIG/zugang.json)."
+        echo "        Skoda hat die Anmeldung mit Benutzername und Passwort abgeschaltet. In der MySkoda-App"
+        echo "        einen API-Schluessel anlegen, im Reiter Einstellungen eintragen und speichern."
+        echo "        Der Dienst bleibt angehalten; der Waechter holt ihn nicht zurueck."
         return 1
     fi
     ordner_anlegen
@@ -588,7 +589,7 @@ case "$1" in
             fi
             if [ -x "$PY" ] && ! zugang_vollstaendig; then
                 rm -f "$SOLL"
-                echo "[$jetzt] Waechter: keine Zugangsdaten - Dienst bleibt angehalten, Sollmerker entfernt." >> "$LOGDATEI"
+                echo "[$jetzt] Waechter: kein API-Schluessel - Dienst bleibt angehalten, Sollmerker entfernt." >> "$LOGDATEI"
                 exit 0
             fi
             echo "[$jetzt] Waechter: Dienst lief nicht, wird neu gestartet." >> "$LOGDATEI"

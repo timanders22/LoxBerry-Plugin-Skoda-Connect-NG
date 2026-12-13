@@ -20,12 +20,10 @@
  *
  * Schaltende Aktionen (nur wenn im Reiter Einstellungen zugelassen):
  *   klima_start &temp=<Grad>    klima_stop
- *   zieltemperatur &temp=<Grad>
  *   laden_start                 laden_stop
- *   ladegrenze &prozent=<%>
- *   scheibe_ein                 scheibe_aus
+ *   ladegrenze &prozent=<50..100, Zehnerschritte>
  *   lueftung_start              lueftung_stop
- *   wecken
+ *   zieltemperatur, scheibe_ein, scheibe_aus, wecken: seit 0.9.57 HTTP 410
  *   abruf                       sofortiger Abruf statt Warten auf den Takt
  *
  * Die Liste steht nicht mehr hier drin, sondern in sk_befehle() - dieser
@@ -188,7 +186,7 @@ if (empty($sk_cfg['endpunkt_ein'])) {
  * fuenf der zwoelf schaltenden Aktionen nicht. */
 $sk_lesend = sk_lesende();
 $sk_alle_befehle = sk_befehle();
-$sk_schaltend = array_keys($sk_alle_befehle);
+$sk_schaltend = array_merge(array_keys($sk_alle_befehle), array_keys(sk_befehle_entfallen()));
 /* is_string davor: ?aktion[]=x macht aus $_GET['aktion'] ein Feld, und
  * (string) darauf erzeugt eine Warnung, die VOR http_response_code()
  * hinausgeht - der Statuscode fehlt dann, und die Abweisung kaeme als HTTP 200
@@ -316,7 +314,7 @@ $sk_alle = sk_fahrzeuge();
  */
 function sk_marke($aktion)
 {
-    if (array_key_exists($aktion, sk_befehle())) {
+    if (array_key_exists($aktion, sk_befehle()) || array_key_exists($aktion, sk_befehle_entfallen())) {
         return 'SET';
     }
     return $aktion === 'status' ? 'SKODA' : strtoupper($aktion);
@@ -386,7 +384,7 @@ function sk_waehlen($alle, $schluessel)
  *   fahrzeuge  die Liste selbst
  *   abruf      gilt fuer das Konto, nicht fuer ein Auto
  */
-$SK_OHNE_FAHRZEUG = array('roh', 'fahrzeuge', 'abruf');
+$SK_OHNE_FAHRZEUG = array_merge(array('roh', 'fahrzeuge', 'abruf'), array_keys(sk_befehle_entfallen()));
 
 $sk_f = sk_waehlen($sk_alle, $sk_fahrzeug);
 if (!in_array($sk_aktion, $SK_OHNE_FAHRZEUG, true) && $sk_f === null) {
@@ -444,7 +442,7 @@ if ($sk_aktion === 'fahrzeuge') {
          * aus fuenf Feldern sechs, ein Zeilenumbruch aus "N=1" zwei Zeilen.
          * Ein Werkzeug, das die Kopfzahl gegen die Zeilenzahl haelt, sieht
          * dann einen Fehler, wo keiner ist - oder uebersieht einen. */
-        echo $sk_nr . ';' . sk_feld($sk_eintrag, 'modell') . ';'
+        echo $sk_nr . ';' . (sk_feld($sk_eintrag, 'name') !== '' ? sk_feld($sk_eintrag, 'name') : sk_feld($sk_eintrag, 'modell')) . ';'
            . sk_feld($sk_eintrag, 'kennzeichen') . ';'
            . sk_feld($sk_eintrag, 'vin') . ';'
            /* ausfaelle_n zuerst: der Dienst schreibt seit 0.9.13 die ZAHL
