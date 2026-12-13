@@ -301,6 +301,8 @@ VORGABEN = {
     "vorklima_min_soc": 20,
     "vorklima_nur_kabel": 0,
     "ansage_kabel_vergessen": 1,
+    "spin_befehle_ein": 0,
+    "befehle_mqtt_steuern": 0,
 }
 
 # Die Ja/Nein-Einstellungen. Sie werden in config() auf 0 oder 1 GEZWUNGEN,
@@ -324,7 +326,8 @@ SCHALTER = ("mqtt_ein", "mqtt_retain", "steuerung_ein", "sitzung_merken",
             "signal_laden_fertig", "signal_laden_abbruch", "signal_offen", "signal_ausfall",
             "signal_vorklima",
             # 0.9.36
-            "haus_fahrzeug_ein", "signal_kabel", "vorklima_nur_kabel", "ansage_kabel_vergessen")
+            "haus_fahrzeug_ein", "signal_kabel", "vorklima_nur_kabel", "ansage_kabel_vergessen",
+            "spin_befehle_ein", "befehle_mqtt_steuern")
 
 # Zustaende, die Loxone als Zahl braucht. Ein unbekannter Zustand wird zu None
 # (am Endpunkt ein Strich), NICHT zu 0.
@@ -335,6 +338,7 @@ KLIMA_AN = {"COOLING": 1, "HEATING": 1, "HEATING_AUXILIARY": 1,
             "VENTILATION": 1, "OFF": 0, "COMPLETED": 0}
 LADEN_AN = {"CHARGING": 1, "CONSERVING": 0, "READY_FOR_CHARGING": 0, "DISCHARGING": 0,
             "CONNECT_CABLE": 0, "CHARGING_INTERRUPTED": 0, "CHARGING_ERROR": 0}
+STANDHEIZUNG_AN = {"PREHEATING": 1, "HEATING_AUXILIARY": 1, "VENTILATION": 1, "OFF": 0}
 KABEL = {"CONNECTED": 1, "DISCONNECTED": 0}
 BEWEGUNG = {"IN_MOTION": 1, "PARKED": 0}
 
@@ -742,10 +746,14 @@ def ganz(wert, ersatz: int) -> int:
 
 def zugang() -> dict:
     z = _mit_zweitschrift(DATEI_ZUGANG, DATEI_ZUGANG_ZWEIT, "zugang")
+    spin = z.get("spin")
+    spin_ok = isinstance(spin, str) and re.fullmatch(r"[0-9]{4}", spin) is not None
     return {
         "email": str(z.get("email") or "").strip(),
         "passwort": str(z.get("passwort") or ""),
         "api_schluessel": str(z.get("api_schluessel") or "").strip(),
+        "spin": spin if spin_ok else "",
+        "spin_ungueltig": spin not in (None, "") and not spin_ok,
     }
 
 
@@ -813,6 +821,7 @@ MQTT_OHNE_RETAIN = frozenset((
     "vorklima",
     # Nachtrag 4 (29.10.2026): Restminuten der Klimatisierung - eine Restzeit, nie behalten.
     "klima_restzeit_min",
+    "standheizung_restzeit_min",
 ))
 
 # Die Themen OBERHALB von fahrzeugN/, die dieser Dienst sendet: der Block
@@ -1299,6 +1308,14 @@ def problem_art(daten) -> str:
     return "" if t in ("", "about:blank") else t[:80]
 
 
+def geheim_schwaerzen(wert: str, geheim) -> str:
+    t = str(wert or "")
+    for g in geheim or ():
+        if g:
+            t = re.sub(r"(?<![0-9A-Za-z])" + re.escape(g) + r"(?![0-9A-Za-z])", "****", t)
+    return t
+
+
 def kurztext(wert, laenge: int = 200) -> str:
     t = " ".join(str(wert or "").split())
     t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "x@x", t)
@@ -1468,6 +1485,17 @@ def abbild_klima(ac) -> dict:
         "scheibe_hinten": kennzahl(feld(ac, "windowHeating", "rear"), AN_AUS),
         "ziel_erreicht_um": iso_zeit(feld(ac, "estimatedReachOfTargetTemperatureAt")),
         "klima_ohne_strom": ja_nein(feld(ac, "airConditioningWithoutExternalPower")),
+    }
+
+
+def abbild_standheizung(ah) -> dict:
+    return {
+        "standheizung_zustand": text(feld(ah, "state")),
+        "standheizung_an": kennzahl(feld(ah, "state"), STANDHEIZUNG_AN),
+        "standheizung_modus": text(feld(ah, "startMode")),
+        "standheizung_dauer_s": zahl(feld(ah, "durationInSeconds")),
+        "standheizung_zieltemperatur": grad_celsius(feld(ah, "targetTemperature")),
+        "standheizung_ziel_um": iso_zeit(feld(ah, "estimatedReachOfTargetTemperatureAt")),
     }
 
 
@@ -3120,7 +3148,7 @@ async def auftrag_ausfuehren(ms, vins: list, cfg: dict, b: dict) -> tuple:
         befehl_fehler_vermerken(err, vin_waehlen(vins, b.get("fahrzeug")) if vins else None)
         ok, meldung, zusatz = 0, fehlertext(err), {}
     if ok == 1 and zusatz.get("vin"):
-        _BREMSE.befehl_buchen(f"{b.get('aktion')}@{zusatz['vin']}", f"{b.get('temp', '')}|{b.get('prozent', '')}")
+        _BREMSE.befehl_buchen(f"{b.get('aktion')}@{zusatz['vin']}", befehl_wert_text(b))
     return (ok, meldung)
 
 
@@ -3517,8 +3545,10 @@ class Schnittstelle:
             self.kontingent.schluessel_merken(koepfe)
             return status, daten, koepfe
         w = warten_lesen(koepfe.get("retry-after"), time.time())
-        raise ApiFehler(status, problem_art(daten),
-                        str(daten.get("detail") or daten.get("title") or "") if isinstance(daten, dict) else "", w)
+        geheim = [self._schluessel] + ([koerper["spin"]] if isinstance(koerper, dict) and koerper.get("spin") else [])
+        raise ApiFehler(status, geheim_schwaerzen(problem_art(daten), geheim),
+                        geheim_schwaerzen(daten.get("detail") or daten.get("title") or "", geheim)
+                        if isinstance(daten, dict) else "", w)
 
     def fahrzeug(self, vin: str) -> tuple:
         status, daten, koepfe = self.anfrage("GET", "/api/v1/vehicles/" + vin, vin)
@@ -3690,7 +3720,46 @@ BEFEHL_WEG = {
     "ladegrenze": ("PUT", "charging/limit", "setChargingLimit", "Ladegrenze %s %% angefordert."),
     "lueftung_start": ("POST", "active-ventilation/start", "startActiveVentilation", "Standlueftung ein angefordert."),
     "lueftung_stop": ("POST", "active-ventilation/stop", "stopActiveVentilation", "Standlueftung aus angefordert."),
+    "standheizung_start": ("POST", "auxiliary-heating/start", "startAuxiliaryHeating", "Standheizung ein angefordert."),
+    "standheizung_stop": ("POST", "auxiliary-heating/stop", "stopAuxiliaryHeating", "Standheizung aus angefordert."),
 }
+STANDHEIZUNG_DAUER_MIN = (1, 60)
+STANDHEIZUNG_MODI = ("HEATING", "VENTILATION")
+
+
+def befehl_wert_text(b: dict) -> str:
+    return "|".join(str(b.get(k, "")) for k in ("temp", "prozent", "dauer", "modus"))
+
+
+def standheizung_koerper(b: dict, cfg: dict, angeboten) -> tuple:
+    """(Koerper, Grund). Grund nicht leer: abweisen. Fahrzeugabhaengige Felder nur, wenn das Fahrzeug sie nennt."""
+    k = {}
+    roh = b.get("dauer")
+    if roh not in (None, ""):
+        d = str(roh).strip()
+        lo, hi = STANDHEIZUNG_DAUER_MIN
+        if not re.fullmatch(r"[0-9]{1,3}", d) or not lo <= int(d) <= hi:
+            return None, "Die Dauer '%s' ist unzulaessig: ganze Minuten von %d bis %d." % (kurztext(d, 20), lo, hi)
+        k["durationInSeconds"] = int(d) * 60
+    roh = b.get("modus")
+    if roh not in (None, ""):
+        if str(roh) not in STANDHEIZUNG_MODI:
+            return None, "Der Modus '%s' ist unzulaessig: HEATING oder VENTILATION." % kurztext(roh, 20)
+        if "startMode" not in angeboten:
+            return None, "Das Fahrzeug bietet bei der Standheizung keine Wahl des Modus an (startMode); der Befehl wird nicht gesendet."
+        k["startMode"] = str(roh)
+    roh = b.get("temp")
+    if roh not in (None, ""):
+        t = zahl(roh, 1)
+        if t is None:
+            return None, "Die Zieltemperatur der Standheizung ist keine Zahl."
+        if t < cfg["temp_min"] or t > cfg["temp_max"]:
+            return None, ("Zieltemperatur %s Grad liegt ausserhalb der eingestellten Grenzen (%s bis %s Grad)."
+                          % (t, cfg["temp_min"], cfg["temp_max"]))
+        if "targetTemperature" not in angeboten:
+            return None, "Das Fahrzeug bietet bei der Standheizung keine Zieltemperatur an (targetTemperature); der Befehl wird nicht gesendet."
+        k["targetTemperature"] = {"value": float(t), "unit": "CELSIUS"}
+    return k, ""
 
 
 async def befehl_ausfuehren(api, vins: list[str], cfg: dict, b: dict) -> tuple[int, str, dict]:
@@ -3744,14 +3813,29 @@ async def befehl_ausfuehren(api, vins: list[str], cfg: dict, b: dict) -> tuple[i
 
     methode, teil, operation, satz = BEFEHL_WEG[aktion]
     ops = (_STAMM.get(vin) or {}).get("operationen")
+    if aktion == "standheizung_start" and not (isinstance(ops, dict) and ops):
+        return (0, "Die Liste 'operations' des Fahrzeugs ist noch nicht bekannt; ohne sie ist offen, ob die "
+                   "Standheizung die S-PIN verlangt. Erst nach einem gelungenen Abruf erneut senden.", {"vin": vin})
     if isinstance(ops, dict) and ops:
         if operation not in ops:
             return (0, "Das Fahrzeug bietet '%s' laut Skoda nicht an (Liste 'operations')." % operation, {"vin": vin})
-        if ops[operation].get("spin"):
-            return (0, "'%s' verlangt bei diesem Fahrzeug die S-PIN; das Plugin fuehrt keine S-PIN." % operation,
-                    {"vin": vin})
+    if aktion == "standheizung_start":
+        koerper, grund = standheizung_koerper(b, cfg, ops[operation].get("parameter") or [])
+        if grund:
+            return (0, grund, {"vin": vin})
+    if isinstance(ops, dict) and ops and ops[operation].get("spin"):
+        if not cfg.get("spin_befehle_ein"):
+            return (0, "'%s' verlangt bei diesem Fahrzeug die S-PIN. Reiter Einstellungen, Haken "
+                       "'Befehle mit S-PIN erlauben'." % operation, {"vin": vin})
+        z = zugang()
+        if not z["spin"]:
+            return (0, "'%s' verlangt bei diesem Fahrzeug die S-PIN, %s. Reiter Einstellungen, Abschnitt Zugang."
+                    % (operation, "die gespeicherte ist ungueltig (nicht 4 Ziffern)" if z["spin_ungueltig"]
+                       else "es ist keine eingetragen"), {"vin": vin})
+        koerper = dict(koerper or {})
+        koerper["spin"] = z["spin"]
 
-    wert_text = f"{b.get('temp', '')}|{b.get('prozent', '')}"
+    wert_text = befehl_wert_text(b)
     erlaubt, grund = _BREMSE.befehl_erlaubt(cfg, f"{aktion}@{vin}", wert_text)
     if not erlaubt:
         return (0, grund, {"vin": vin})
@@ -3765,6 +3849,8 @@ async def befehl_ausfuehren(api, vins: list[str], cfg: dict, b: dict) -> tuple[i
         zusatz["temp"] = wert
     elif aktion == "ladegrenze":
         zusatz["prozent"] = wert
+    elif aktion == "standheizung_start":
+        zusatz.update({k: b[k] for k in ("dauer", "modus", "temp") if b.get(k) not in (None, "")})
     nachsatz = " Skoda hat den Auftrag angenommen; ob das Fahrzeug ihn ausfuehrt, zeigt der naechste Abruf."
     return (1, (satz % wert if "%s" in satz else satz) + nachsatz, zusatz)
 
@@ -3815,8 +3901,7 @@ async def warteschlange(api, vins: list[str], cfg: dict) -> bool:
             befehl_fehler_vermerken(err, vin_waehlen(vins, b.get("fahrzeug")) if vins else None)
             ok, meldung, zusatz = 0, fehlertext(err), {}
         if ok == 1 and zusatz.get("vin"):
-            _BREMSE.befehl_buchen(f"{b.get('aktion')}@{zusatz['vin']}",
-                                  f"{b.get('temp', '')}|{b.get('prozent', '')}")
+            _BREMSE.befehl_buchen(f"{b.get('aktion')}@{zusatz['vin']}", befehl_wert_text(b))
         antwort_schreiben(kennung, ok, meldung, zusatz)
         _LOG.info("Befehl %s (%s): ok=%s %s", kennung, b.get("aktion"), ok, meldung)
         if b.get("aktion") == "abruf" and ok:
@@ -3886,9 +3971,11 @@ async def fahrzeug_abrufen(api, vin: str, cfg: dict) -> dict:
         d.update(abbild_position(v["parkingPosition"]))
     if isinstance(v.get("odometer"), dict):
         d["kilometerstand"] = zahl(feld(v, "odometer", "mileageInKm"))
-    for teil, schluessel in (("auxiliaryHeating", "standheizung_zustand"), ("activeVentilation", "lueftung_zustand")):
-        if isinstance(v.get(teil), dict):
-            d[schluessel] = text(feld(v, teil, "state"))
+    if isinstance(v.get("auxiliaryHeating"), dict):
+        geliefert.append("standheizung")
+        d.update(abbild_standheizung(v["auxiliaryHeating"]))
+    if isinstance(v.get("activeVentilation"), dict):
+        d["lueftung_zustand"] = text(feld(v, "activeVentilation", "state"))
     if isinstance(v.get("operations"), list):
         _STAMM.setdefault(vin, {})["operationen"] = abbild_operationen(v["operations"])
         d["operationen"] = sorted(_STAMM[vin]["operationen"])
@@ -3931,12 +4018,14 @@ MQTT_FELDER = (
     # (aus ziel_erreicht_um; -1 ohne Aussage, 0 nach dem Ende). Nicht im Abbild.
     "klima_restzeit_min",
     "kontingent",
+    "standheizung_an", "standheizung_dauer_s", "standheizung_zieltemperatur", "standheizung_restzeit_min",
 )
 
 # Textthemen. Sie stehen getrennt, weil eine LEERE Nutzlast mit 'retain' ein
 # behaltenes Thema loescht - ein leerer Text wird deshalb gar nicht gesendet.
 MQTT_TEXTFELDER = (
     "kennzeichen", "ladezustand", "klima_zustand", "adresse",
+    "standheizung_zustand", "standheizung_modus",
 )
 
 # Seit 0.9.57 ohne Quelle (die MySkoda Public API liefert sie nicht). Sie bleiben eigene Themen fuer das
@@ -3972,6 +4061,11 @@ OHNE_AUSSAGE = {
     "laenge": "position",
     "zuhause": "position",
     "heim_entfernung_m": "position",
+    "standheizung_zustand": "standheizung",
+    "standheizung_an": "standheizung",
+    "standheizung_modus": "standheizung",
+    "standheizung_dauer_s": "standheizung",
+    "standheizung_zieltemperatur": "standheizung",
 }
 # Nur Aenderungen, der volle Satz alle 30 Minuten (M7, Nr. 26). Lebenszeichen
 # und fahrzeugN/ok, fahrzeugN/ts gehen in jedem Durchgang hinaus.
@@ -3999,9 +4093,11 @@ MQTT_FEHLWERT = {"aussentemperatur": -999}
 MQTT_MESSWERT_ENDPUNKT = {
     "ladeleistung_kw": "laden", "ladetempo_kmh": "laden", "restzeit_min": "laden",
     "klima_restzeit_min": "klima",
+    "standheizung_restzeit_min": "standheizung",
 }
 # Aussagen des Dienstes - die Regel laesst sie in Ruhe. vorklima traegt -1 schon als "gescheitert".
 MQTT_OHNE_FEHLWERT = ("ok", "ts", "vorklima")
+RESTMIN_QUELLE = {"klima_restzeit_min": "ziel_erreicht_um", "standheizung_restzeit_min": "standheizung_ziel_um"}
 _RESTMIN = {"quelle": {}, "gesendet": {}}
 
 
@@ -4070,9 +4166,9 @@ def mqtt_fahrzeugpaare(nummer, f: dict, cfg: dict) -> dict:
     geliefert = f.get("geliefert") or []
     heim = cfg.get("heim_breite") not in ("", None) and cfg.get("heim_laenge") not in ("", None)
     for feld in MQTT_FELDER + MQTT_TEXTFELDER:
-        if feld == "klima_restzeit_min":
-            # Nachtrag 4: aus der Endzeit der Klimatisierung (nicht im Abbild).
-            ende = f.get("ziel_erreicht_um")
+        if feld in RESTMIN_QUELLE:
+            # Nachtrag 4: aus der Endzeit der Klimatisierung bzw. Standheizung (nicht im Abbild).
+            ende = f.get(RESTMIN_QUELLE[feld])
             w = None if ende is None else restminuten(ende, time.time())
         else:
             w = g41_wert(nummer, feld, f)
@@ -4385,10 +4481,11 @@ def abbild_schreiben(stand: dict, cfg: dict, ok: int, fehler: str = "",
         for nummer, f in fahrzeuge.items():
             fz_paare.update(mqtt_fahrzeugpaare(nummer, f, cfg))
         # Nachtrag 4: Endzeiten fuer das Nachfuehren je Minute (nur Fahrzeuge mit ok 1).
-        _RESTMIN["quelle"] = {str(nr): {"klima_restzeit_min": f.get("ziel_erreicht_um")}
+        _RESTMIN["quelle"] = {str(nr): {th: f.get(q) for th, q in RESTMIN_QUELLE.items() if f.get(q) is not None}
                               for nr, f in fahrzeuge.items()
-                              if f.get("ok") and f.get("ziel_erreicht_um") is not None}
-        _RESTMIN["gesendet"] = {k: v for k, v in fz_paare.items() if k.endswith("/klima_restzeit_min")}
+                              if f.get("ok") and any(f.get(q) is not None for q in RESTMIN_QUELLE.values())}
+        _RESTMIN["gesendet"] = {k: v for k, v in fz_paare.items()
+                                if k.rsplit("/", 1)[-1] in RESTMIN_QUELLE}
         paare, voll = mqtt_aenderungen(immer, fz_paare, praefix, retain)
         versucht, schlecht = lebenszeichen_senden(paare, praefix, retain)
         mqtt_gesendet_merken(paare, praefix, retain, voll, versucht, schlecht)
@@ -5026,6 +5123,16 @@ def selbsttest() -> int:
     if z["email"] or z["passwort"]:
         zeilen.append("[INFO] Benutzername/Passwort der frueheren Anmeldung sind noch gespeichert und werden "
                       "nicht mehr benutzt (Reiter Einstellungen: loeschen)")
+    spin_ein = bool(config().get("spin_befehle_ein"))
+    if z["spin_ungueltig"]:
+        fehler += 1
+        zeilen.append("[FEHL] Die gespeicherte S-PIN ist ungueltig (nicht 4 Ziffern) und wird nicht benutzt")
+    elif spin_ein and not z["spin"]:
+        fehler += 1
+        zeilen.append("[FEHL] 'Befehle mit S-PIN erlauben' ist an, aber keine S-PIN eingetragen")
+    else:
+        zeilen.append("[OK]   S-PIN %s, Befehle mit S-PIN %s" % ("eingetragen" if z["spin"] else "nicht eingetragen",
+                                                              "erlaubt" if spin_ein else "gesperrt"))
     try:
         rechte = oct(DATEI_ZUGANG.stat().st_mode & 0o777)
         passt = (DATEI_ZUGANG.stat().st_mode & 0o077) == 0

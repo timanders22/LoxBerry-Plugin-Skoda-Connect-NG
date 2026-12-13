@@ -437,6 +437,7 @@ if ($sk_post && isset($_POST['speichern'])) {
     }
 
     $sk_cfg['steuerung_ein'] = isset($_POST['steuerung_ein']) ? 1 : 0;
+    $sk_cfg['spin_befehle_ein'] = isset($_POST['spin_befehle_ein']) ? 1 : 0;
 
     // 0.9.40: beide Zahlen aus der Karte zusammen ins Feld Breitengrad kopiert ("50.123, 8.456") - hier aufteilen,
     // wenn Laengengrad leer ist oder schon die zweite Zahl traegt. Eine Kommazahl allein ("51,3") bleibt eine Zahl.
@@ -489,6 +490,16 @@ if ($sk_post && isset($_POST['speichern'])) {
             $sk_schl = '';
         }
     }
+    $sk_spin = isset($_POST['spin']) ? $_POST['spin'] : '';
+    if (!is_string($sk_spin) || ($sk_spin !== '' && !sk_spin_pruefen($sk_spin))) {
+        $sk_fehler[] = sk_t('EINST.FEHLER_SPIN');
+        $sk_falsch[] = 'spin';
+        $sk_spin = '';
+    } elseif ($sk_spin !== '' && isset($_POST['spin_loeschen'])) {
+        $sk_fehler[] = sk_t('EINST.FEHLER_SPIN_WIDERSPRUCH');
+        $sk_falsch[] = 'spin';
+        $sk_spin = '';
+    }
     $sk_vins_roh = isset($_POST['vins']) ? $_POST['vins'] : '';
     if (!is_string($sk_vins_roh)) {
         $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_LISTE'), sk_t('EINST.L_VINS'));
@@ -532,7 +543,7 @@ if ($sk_post && isset($_POST['speichern'])) {
         /* NICHTS gespeichert. Das Passwort und die Sprechtoken reisen nie mit
          * (ansage_x2_felder() nennt die Token nicht). */
         $sk_eingaben = sk_eingaben_sammeln('einst', array_merge($sk_zahlfelder,
-            array('heim_breite', 'heim_laenge', 'vins', 'steuerung_ein'),
+            array('heim_breite', 'heim_laenge', 'vins', 'steuerung_ein', 'spin_befehle_ein'),
             $sk_anlass_felder, ansage_x2_felder(sk_ansage_opt()), ansage_regeln_x2_felder(), array('ansage_tafel_ein', 'ansage_tafel_namen', 'ansage_homepod_ein', 'ansage_homepod_geraet'), sk_ziele_x2_felder()), $sk_falsch);     // 0.9.39: Tafel und HomePod dazu
     } elseif (sk_config_speichern($sk_cfg)) {
         $sk_meldungen[] = sk_t('EINST.GESPEICHERT');
@@ -552,11 +563,25 @@ if ($sk_post && isset($_POST['speichern'])) {
                 $sk_teil = true;
             }
         } else {
-            if (!sk_zugang_speichern(null, null, $sk_schl)) {
+            if (!sk_zugang_speichern(null, null, $sk_schl, $sk_spin)) {
                 $sk_fehler[] = sk_t('EINST.FEHLER_ZUGANG_SPEICHERN');
                 $sk_teil = true;
-            } elseif ($sk_schl !== '') {
-                sk_log_zeile('API-Schluessel gespeichert.');
+            } else {
+                if ($sk_schl !== '') {
+                    sk_log_zeile('API-Schluessel gespeichert.');
+                }
+                if ($sk_spin !== '') {
+                    sk_log_zeile('S-PIN gespeichert.');
+                }
+            }
+            if (isset($_POST['spin_loeschen'])) {
+                if (sk_zugang_spin_loeschen()) {
+                    $sk_meldungen[] = sk_t('EINST.SPIN_GELOESCHT');
+                    sk_log_zeile('S-PIN geloescht.');
+                } else {
+                    $sk_fehler[] = sk_t('EINST.FEHLER_ZUGANG_LOESCHEN');
+                    $sk_teil = true;
+                }
             }
             if (isset($_POST['alt_zugang_loeschen'])) {
                 if (sk_zugang_alt_loeschen()) {
@@ -571,6 +596,9 @@ if ($sk_post && isset($_POST['speichern'])) {
         $sk_zg = sk_zugang();
         if ($sk_zg['schluessel'] === 0) {
             $sk_warnungen[] = sk_t('EINST.SCHLUESSEL_FEHLT');
+        }
+        if (!empty($sk_cfg['spin_befehle_ein']) && !$sk_zg['spin_gueltig']) {
+            $sk_warnungen[] = sk_t('EINST.SPIN_SCHALTER_OHNE');
         }
     } else {
         $sk_fehler[] = sprintf(sk_t('EINST.FEHLER_SPEICHERN'), $sk_p['config']);
@@ -728,15 +756,17 @@ if ($sk_post && isset($_POST['save_mqtt'])) {
 
 /* ---------------- Befehle ueber MQTT und HTTP-Endpunkt (Gruppe 41, eigenes Formular) ----------------
  * befehle_mqtt_ein (G2, E4) und endpunkt_ein (G3). Nach dem Speichern wird die Bruecke gestartet bzw.
- * angehalten; ihr Waechter in cron.01min haelt den Zustand danach. Einen zweiten Haken fuer eingreifende
- * Befehle gibt es bei Skoda nicht (keine eingreifenden Befehle). */
+ * angehalten; ihr Waechter in cron.01min haelt den Zustand danach. Seit 0.9.58 der zweite Haken
+ * befehle_mqtt_steuern fuer die Standheizung (eingreifend). */
 if ($sk_post && isset($_POST['save_befehle'])) {
     $sk_bcfg = sk_config();
     $sk_bcfg['befehle_mqtt_ein'] = isset($_POST['befehle_mqtt_ein']) ? 1 : 0;
+    $sk_bcfg['befehle_mqtt_steuern'] = isset($_POST['befehle_mqtt_steuern']) ? 1 : 0;
     $sk_bcfg['endpunkt_ein'] = isset($_POST['endpunkt_ein']) ? 1 : 0;
     if (sk_config_speichern($sk_bcfg)) {
         $sk_meldungen[] = sk_t('EINST.GESPEICHERT');
         sk_log_zeile('Befehle ueber MQTT ' . ($sk_bcfg['befehle_mqtt_ein'] ? 'an' : 'aus')
+            . ', eingreifende ueber MQTT ' . ($sk_bcfg['befehle_mqtt_steuern'] ? 'an' : 'aus')
             . ', HTTP-Endpunkt ' . ($sk_bcfg['endpunkt_ein'] ? 'an' : 'aus') . '.');
         list($sk_brc, $sk_bwas, $sk_baus) = sk_bruecke_schalten($sk_bcfg);
         if ($sk_bwas !== '' && $sk_brc !== null && (int) $sk_brc !== 0) {
@@ -995,7 +1025,8 @@ if ($sk_post && isset($_POST['sk_zurueck'])) {
             $zg = isset($r['teile']['zugang']) && is_array($r['teile']['zugang']) ? $r['teile']['zugang'] : null;
             if ($zg !== null) {
                 if (sk_zugang_speichern($zg['email'], $zg['passwort'],
-                        isset($zg['api_schluessel']) ? $zg['api_schluessel'] : null)) {
+                        isset($zg['api_schluessel']) ? $zg['api_schluessel'] : null,
+                        isset($zg['spin']) ? $zg['spin'] : null)) {
                     $h[] = sk_t('EINST.SICH_ZUGANG_UEBERNOMMEN');
                     sk_log_zeile('Zugangsdaten aus der Sicherung uebernommen.');
                 } else {
@@ -1399,6 +1430,17 @@ if ($sk_rahmen) {
   <div class="sm-hilfe"><?= sk_t('EINST.H_SCHLUESSEL') ?></div>
 </div>
 <div class="sm-feld">
+  <label for="spin"><?= sk_e(sk_t('EINST.L_SPIN')) ?></label>
+  <input data-role="none" type="password" id="spin" name="spin" value="" maxlength="4" inputmode="numeric" autocomplete="new-password"<?= sk_fm('spin') ?> placeholder="<?= sk_e(sk_t($sk_zg['spin'] ? ($sk_zg['spin_gueltig'] ? 'EINST.SPIN_GESETZT' : 'EINST.SPIN_UNGUELTIG') : 'EINST.SPIN_LEER')) ?>">
+  <div class="sm-hilfe"><?= sk_t('EINST.H_SPIN') ?></div>
+<?php if ($sk_zg['spin']) { ?>
+  <label style="display:inline-flex;align-items:center;gap:8px;">
+    <input data-role="none" type="checkbox" name="spin_loeschen" value="1">
+    <?= sk_e(sk_t('EINST.L_SPIN_LOESCHEN')) ?>
+  </label>
+<?php } ?>
+</div>
+<div class="sm-feld">
   <label for="vins"><?= sk_e(sk_t('EINST.L_VINS')) ?></label>
   <input data-role="none" type="text" id="vins" name="vins" value="<?= sk_e(sk_fw('einst', 'vins', trim((string) $sk_cfg['vins']) !== '' ? (string) $sk_cfg['vins'] : $sk_vins_vorschlag)) ?>"<?= sk_fm('vins') ?> placeholder="TMBJJ7NX0R1234567">
   <div class="sm-hilfe"><?= sk_t('EINST.H_VINS') ?></div>
@@ -1445,6 +1487,13 @@ if ($sk_rahmen) {
     <input data-role="none" type="checkbox" name="steuerung_ein" value="1" <?= sk_fh('einst', 'steuerung_ein', !empty($sk_cfg['steuerung_ein'])) ? 'checked' : '' ?>>
     <?= sk_e(sk_t('EINST.L_STEUERUNG_EIN')) ?>
   </label>
+</div>
+<div class="sm-feld">
+  <label style="display:inline-flex;align-items:center;gap:8px;">
+    <input data-role="none" type="checkbox" name="spin_befehle_ein" value="1" <?= sk_fh('einst', 'spin_befehle_ein', !empty($sk_cfg['spin_befehle_ein'])) ? 'checked' : '' ?>>
+    <?= sk_e(sk_t('EINST.L_SPIN_BEFEHLE')) ?>
+  </label>
+  <div class="sm-hilfe"><?= sk_t('EINST.H_SPIN_BEFEHLE') ?></div>
 </div>
 <div class="sm-feld">
   <label for="temp_min"><?= sk_e(sk_t('EINST.L_TEMP_MIN')) ?></label>
@@ -1962,6 +2011,13 @@ if (($sk_cfg['empf_thema'] !== '' || !empty($sk_cfg['abfahrt_ein']))
 </div>
 <div class="sm-feld">
   <label style="display:inline-flex;align-items:center;gap:8px;">
+    <input data-role="none" type="checkbox" name="befehle_mqtt_steuern" value="1" <?= !empty($sk_cfg['befehle_mqtt_steuern']) ? 'checked' : '' ?>>
+    <?= sk_e(sk_t('BEFEHL.L_STEUERN')) ?>
+  </label>
+  <div class="sm-hilfe"><?= sk_t('BEFEHL.H_STEUERN') ?></div>
+</div>
+<div class="sm-feld">
+  <label style="display:inline-flex;align-items:center;gap:8px;">
     <input data-role="none" type="checkbox" name="endpunkt_ein" value="1" <?= !empty($sk_cfg['endpunkt_ein']) ? 'checked' : '' ?>>
     <?= sk_e(sk_t('BEFEHL.L_ENDPUNKT')) ?>
   </label>
@@ -2158,6 +2214,8 @@ foreach ($sk_liste as $sk_n) { ?>
     $sk_b[2] !== '' ? '&amp;' . sk_e($sk_b[2]) . '=' . sk_e(sk_befehl_platzhalter($sk_b[2])) : '' ?></span></td>
     <td><?= sk_t($sk_b[1]) ?></td></tr>
 <?php } ?>
+<tr><td><span class="sm-mono">/plugins/<?= sk_e($sk_p['plugin']) ?>/index.php?token=<?= sk_e($sk_token) ?>&amp;aktion=standheizung_start&amp;fahrzeug=1&amp;dauer=30&amp;modus=HEATING&amp;temp=21</span></td>
+    <td><?= sk_t('LOX.STANDHZ_PARAMETER') ?></td></tr>
 </table>
 <p class="sm-hilfe"><?= sk_t('LOX.VA_HINWEIS') ?></p>
 <div class="sm-warnung"><?= sk_t('LOX.S5_WARNUNG') ?></div>
@@ -2612,6 +2670,7 @@ if (sk_mit_zielen()) { echo ansage_testknoepfe_html(sk_tts(), sk_ansage_k(), arr
 </div>
 </form>
 
+<div class="sm-hinweis"><?= sk_t('TEST.STANDHZ_KEIN_KNOPF') ?></div>
 <div class="sm-warnung"><b><?= sk_e(sk_t('TEST.H_UNGEPRUEFT')) ?></b><br><?= sk_t('TEST.UNGEPRUEFT') ?></div>
 </div>
 

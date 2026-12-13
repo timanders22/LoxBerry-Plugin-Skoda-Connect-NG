@@ -315,7 +315,11 @@ if [ "$UPG_MARKE" = 1 ] && command -v perl >/dev/null 2>&1; then
 fi
 chmod 600 "$PCONFIG/skoda.json" 2>/dev/null
 
-# ---------- Die S-PIN abraeumen, die es nicht mehr gibt (0.9.11) ----------
+# ---------- Die S-PIN von 0.9.10 abraeumen (seit 0.9.11) ----------
+#
+# Seit 0.9.58 fuehrt zugang.json wieder eine S-PIN (Standheizung). Abgeraeumt
+# wird deshalb nur noch die aus einer Fassung bis 0.9.10: deren Datei kennt
+# den Schluessel api_schluessel nicht, jede ab 0.9.57 geschriebene traegt ihn.
 #
 # WARUM DIESER BLOCK HIER OBEN STEHT UND NICHT MEHR UNTEN
 #
@@ -358,7 +362,7 @@ try:
         d = json.load(f)
 except Exception:
     sys.exit(3)
-if not isinstance(d, dict) or 'spin' not in d:
+if not isinstance(d, dict) or 'spin' not in d or 'api_schluessel' in d:
     sys.exit(2)
 d.pop('spin', None)
 neu = json.dumps(d, ensure_ascii=False, indent=1)
@@ -378,7 +382,7 @@ PYENDE
     SK_SPIN_RC=$?
     if [ "$SK_SPIN_RC" = 0 ]; then
         SPIN_WEG=$((SPIN_WEG + 1))
-        echo "<OK> Die nicht mehr benutzte S-PIN wurde aus $(basename "$Z") entfernt."
+        echo "<OK> Die S-PIN einer Fassung bis 0.9.10 wurde aus $(basename "$Z") entfernt."
     elif [ "$SK_SPIN_RC" = 2 ]; then
         :   # 0.9.43: das Wort steht in der Datei, ist aber kein Schluessel - nichts zu entfernen, kein <FAIL>
     else
@@ -388,8 +392,8 @@ PYENDE
     fi
 done
 if [ "$SPIN_WEG" -gt 0 ]; then
-    echo "<INFO> Das Feld S-PIN gibt es in der Oberflaeche nicht mehr. Es kehrt zurueck,"
-    echo "<INFO> wenn das Plugin Ver- und Entriegeln anbietet - dann wird es gebraucht."
+    echo "<INFO> Seit 0.9.58 laesst sich die S-PIN fuer die Standheizung wieder eintragen"
+    echo "<INFO> (Reiter Einstellungen); die alte wird nicht uebernommen."
 fi
 
 # ---------- Python suchen ----------

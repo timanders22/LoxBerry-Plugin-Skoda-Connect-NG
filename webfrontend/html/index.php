@@ -23,6 +23,7 @@
  *   laden_start                 laden_stop
  *   ladegrenze &prozent=<50..100, Zehnerschritte>
  *   lueftung_start              lueftung_stop
+ *   standheizung_start [&dauer=<1..60 min>&modus=HEATING|VENTILATION&temp=<Grad>]   standheizung_stop
  *   zieltemperatur, scheibe_ein, scheibe_aus, wecken: seit 0.9.57 HTTP 410
  *   abruf                       sofortiger Abruf statt Warten auf den Takt
  *
@@ -242,6 +243,8 @@ function sk_param($name, $muster, $vorgabe = '')
 $sk_fahrzeug = sk_param('fahrzeug', '/^([0-9]{1,2}|[A-Za-z0-9]{17})$/', '1');
 $sk_temp     = sk_param('temp', '/^[0-9]{1,2}([.,][05])?$/', '');
 $sk_prozent  = sk_param('prozent', '/^[0-9]{1,3}$/', '');
+$sk_dauer    = sk_param('dauer', '/^[0-9]{1,3}$/', '');
+$sk_modus    = sk_param('modus', '/^(HEATING|VENTILATION)$/', '');
 
 /* ---------------- Hilfsausgabe ---------------- */
 function sk_w($v)
@@ -500,6 +503,13 @@ if ($sk_f !== null) {
                      ? count($sk_f['ausfaelle']) : 0);
 }
 
+/** Modus der Standheizung als Zahl fuer Loxone: 1 HEATING, 2 VENTILATION, sonst ohne Aussage. */
+function sk_standhz_modus($m)
+{
+    $z = array('HEATING' => 1, 'VENTILATION' => 2);
+    return is_string($m) && isset($z[$m]) ? $z[$m] : null;
+}
+
 /** Ein Wert aus dem Abbild, oder null. */
 function sk_v($f, $name)
 {
@@ -510,7 +520,7 @@ if ($sk_aktion === 'status') {
     printf("SKODA;OK=%d;SOC=%s;TANK=%s;REICHW=%s;KM=%s;VERR=%s;TUEREN=%s;FENSTER=%s;"
          . "KOFFER=%s;HAUBE=%s;LICHT=%s;KLIMA=%s;ZIELTEMP=%s;AUSSEN=%s;WARN=%s;"
          . "ERREICH=%s;BEWEG=%s;ZUEND=%s;ZUHAUSE=%s;HEIMENTF=%s;EMPFEHLUNG=%s;"
-         . "AUSFAELLE=%d;ZAEHLER=%d;ALTER=%d\n",
+         . "AUSFAELLE=%d;ZAEHLER=%d;ALTER=%d;STANDHZ=%s;STANDHZMODUS=%s;STANDHZDAUER=%s;STANDHZZIEL=%s\n",
         $sk_ok,
         sk_w(sk_v($sk_f, 'soc')), sk_w(sk_v($sk_f, 'tank_prozent')),
         sk_w(sk_v($sk_f, 'reichweite_km')), sk_w(sk_v($sk_f, 'kilometerstand')),
@@ -527,7 +537,10 @@ if ($sk_aktion === 'status') {
          * der Fahrzeugzeile, damit ein Loxone-Baustein alles aus einer
          * Antwort bekommt. */
         sk_w(isset($sk_lox['empfehlung']) ? $sk_lox['empfehlung'] : null),
-        $sk_ausfaelle, $sk_zaehler, $sk_alter);
+        $sk_ausfaelle, $sk_zaehler, $sk_alter,
+        sk_w(sk_v($sk_f, 'standheizung_an')),
+        sk_w(sk_standhz_modus(sk_v($sk_f, 'standheizung_modus'))),
+        sk_w(sk_v($sk_f, 'standheizung_dauer_s')), sk_w(sk_v($sk_f, 'standheizung_zieltemperatur')));
     exit;
 }
 
@@ -587,7 +600,8 @@ if ($sk_aktion === 'position') {
  * Funktion, die die Befehlsbruecke (bin/befehle_zuordnung.php) ruft. Reihenfolge, Antwortzeilen und
  * HTTP-Codes sind dieselben wie bis 0.9.33 (dort inline): Zusatzwert (TEMP_FEHLT/PROZENT_FEHLT),
  * Steuerung, Dienst, Warteschlange mit Warten auf den Dienst. */
-$sk_erg = sk_befehl_annehmen($sk_aktion, array('temp' => $sk_temp, 'prozent' => $sk_prozent), $sk_fahrzeug, 'http');
+$sk_erg = sk_befehl_annehmen($sk_aktion, array('temp' => $sk_temp, 'prozent' => $sk_prozent,
+    'dauer' => $sk_dauer, 'modus' => $sk_modus), $sk_fahrzeug, 'http');
 if ($sk_erg['art'] === 'abgewiesen') {
     http_response_code((int) $sk_erg['http']);
     foreach ($sk_erg['zeilen'] as $sk_zeile) {

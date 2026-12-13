@@ -29,7 +29,7 @@
 #
 # Was ein Upgrade zusaetzlich braucht, steht hier. Alles andere hat
 # postinstall.sh zu diesem Zeitpunkt bereits erledigt, einschliesslich des
-# Zurueckspielens der gesicherten Konfiguration und des Abraeumens der S-PIN.
+# Zurueckspielens der gesicherten Konfiguration und des Abraeumens einer S-PIN von 0.9.10.
 # ---------------------------------------------------------------------------
 
 ARGV3=$3

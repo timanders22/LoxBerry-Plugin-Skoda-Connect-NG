@@ -79,6 +79,16 @@ function sk_pruefungen($netz = true)
     if ($z['email'] !== '' || $z['laenge'] > 0) {
         $zeilen[] = sk_pruefzeile(-1, sk_t('TEST.F_ALTZUGANG'), sk_t('TEST.A_ALTZUGANG'));
     }
+    $sk_spin_ein = !empty($cfg['spin_befehle_ein']);
+    if ($z['spin'] && !$z['spin_gueltig']) {
+        $zeilen[] = sk_pruefzeile(0, sk_t('TEST.F_SPIN'), sk_t('TEST.A_SPIN_UNGUELTIG'));
+    } elseif ($sk_spin_ein) {
+        $zeilen[] = sk_pruefzeile($z['spin'] ? 1 : 0, sk_t('TEST.F_SPIN'),
+            sk_t($z['spin'] ? 'TEST.A_SPIN_AN' : 'TEST.A_SPIN_AN_OHNE'));
+    } else {
+        $zeilen[] = sk_pruefzeile($z['spin'] ? -1 : 1, sk_t('TEST.F_SPIN'),
+            sk_t($z['spin'] ? 'TEST.A_SPIN_AUS_MIT' : 'TEST.A_SPIN_AUS'));
+    }
     $ablauf = sk_schluessel_ablauf();
     if ($ablauf > 0) {
         $tage = sk_schluessel_tage($ablauf);

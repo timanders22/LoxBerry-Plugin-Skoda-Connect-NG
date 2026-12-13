@@ -3,9 +3,10 @@
 Bindet **Skoda-Fahrzeuge** über die offizielle MySkoda Public API an Loxone an:
 Ladezustand, Tankfüllstand, Reichweite, Kilometerstand, Verriegelung, Türen
 und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
-Klimatisierung, Ladevorgang, Ladegrenze und Standlüftung schalten.
+Klimatisierung, Ladevorgang, Ladegrenze, Standlüftung und Standheizung
+schalten.
 
-> **Fassung 0.9.57 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
+> **Fassung 0.9.58 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
 > sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
 > ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
@@ -15,6 +16,17 @@ Klimatisierung, Ladevorgang, Ladegrenze und Standlüftung schalten.
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.58
+
+**Standheizung mit S-PIN – ab Werk aus.**
+
+- **Neue Befehle** `standheizung_start` und `standheizung_stop`, über den Endpunkt (mit Token), über MQTT und im Dienst. `standheizung_start` nimmt drei frei wählbare Parameter: `dauer` (ganze Minuten, 1 bis 60), `modus` (`HEATING` oder `VENTILATION`) und `temp` (halbe Grad innerhalb der eingestellten Grenzen). Modus und Temperatur sendet das Plugin nur, wenn das Fahrzeug sie laut Skoda anbietet; bietet es sie nicht an, wird der Befehl mit Grund abgewiesen, statt dass Skoda ihn mit HTTP 422 zurückweist. Die Befehle zählen zum Kontingent von 20 Anfragen je Stunde und VIN.
+- **S-PIN:** Im Reiter *Einstellungen*, Abschnitt *Zugang*, lässt sich die S-PIN eintragen – dieselbe wie in der MySkoda-App. Sie liegt mit dem API-Schlüssel in `zugang.json` (Rechte 0600), wird nie angezeigt (nur „eingetragen“ oder „nicht eingetragen“), nie protokolliert und geht nie über MQTT oder den Endpunkt hinaus. Ein leeres Feld behält die gespeicherte S-PIN, ein eigener Haken löscht sie. Angenommen werden genau vier Ziffern; alles andere wird abgewiesen. Mit „Einstellungen sichern“ geht sie nur mit, wenn „Zugangsdaten mitsichern“ angehakt ist.
+- **Zwei neue Haken, beide ab Werk aus:** „Befehle mit S-PIN erlauben“ (Reiter *Einstellungen*) und „Eingreifende Befehle (Standheizung) auch über MQTT annehmen“ (Reiter *MQTT*). Solange der erste aus ist oder keine S-PIN eingetragen ist, wird jeder Befehl, für den Skoda die S-PIN verlangt, mit Grund abgewiesen. Über MQTT wirkt die Standheizung nur, wenn beide an sind.
+- **Zustand:** neue MQTT-Themen `skoda/fahrzeugN/standheizung_zustand`, `standheizung_an`, `standheizung_modus`, `standheizung_dauer_s`, `standheizung_zieltemperatur` (behalten) und `standheizung_restzeit_min` (flüchtig). Am Endpunkt hinten angehängt: `STANDHZ`, `STANDHZMODUS` (1 Heizen, 2 Lüften), `STANDHZDAUER` (Sekunden), `STANDHZZIEL`. Bestehende Felder bleiben an ihrer Stelle.
+- **Reiter *Test*:** eine Prüfzeile, ob S-PIN und Haken zusammenpassen. Einen Knopf, der die Standheizung startet, gibt es dort bewusst nicht: ein Test soll das Fahrzeug nicht heizen.
+- **Ungeprüft:** gebaut und geprüft nur gegen eine Nachbildung der MySkoda Public API. Nicht gemessen: ein echtes Fahrzeug mit Standheizung, die Antwort von Skoda auf eine falsche S-PIN und ob die S-PIN bei Skoda immer vierstellig ist.
 
 ## Neu in 0.9.57
 
@@ -1477,11 +1489,10 @@ geht in der Kopfzeile `X-API-Key`, nie in der Adresse. Benutzername und
 Passwort aus früheren Fassungen bleiben liegen, bis sie mit dem eigenen
 Haken gelöscht werden; benutzt werden sie nicht mehr.
 
-Ein S-PIN-Feld gibt es **seit 0.9.11 nicht mehr**: Ver- und Entriegeln bietet
-dieses Plugin bewusst nicht an, und nur dafür verlangt MySkoda die S-PIN. Ein
-Geheimnis, das nichts bewirkt, ist reines Risiko — es lag dauerhaft auf der
-Platte und wanderte bei jedem Upgrade in eine Zweitschrift daneben. Ein noch
-vorhandener Wert wird beim nächsten Speichern mit entfernt.
+Ein S-PIN-Feld gab es von 0.9.11 bis 0.9.57 nicht: das Plugin benutzte die
+S-PIN nicht. Seit 0.9.58 kehrt es für die Standheizung zurück (Abschnitt
+„Neu in 0.9.58“); die S-PIN liegt dann in `zugang.json` neben dem Schlüssel.
+Eine S-PIN aus einer Fassung bis 0.9.10 räumt `postinstall.sh` weiter ab.
 
 *(Bis 0.9.12 stand hier weiter „Ein S-PIN-Feld gibt es" — im Widerspruch zum
 Abschnitt über 0.9.11 dreißig Zeilen weiter oben. Berichtigt mit 0.9.13.)*
@@ -1503,7 +1514,7 @@ statt ihrer darf überall auch die Fahrgestellnummer stehen
 
 | Aufruf | Zweck |
 |---|---|
-| `?token=T&aktion=status&fahrzeug=N` | `SKODA;OK=..;SOC=..;TANK=..;REICHW=..;KM=..;VERR=..;TUEREN=..;FENSTER=..;KOFFER=..;HAUBE=..;LICHT=..;KLIMA=..;ZIELTEMP=..;AUSSEN=..;WARN=..;ERREICH=..;BEWEG=..;ZUEND=..;ZUHAUSE=..;HEIMENTF=..;EMPFEHLUNG=..;AUSFAELLE=..;ZAEHLER=..;ALTER=..` (seit 0.9.57 stehen `AUSSEN`, `WARN`, `ERREICH`, `ZUEND` immer auf „-“) |
+| `?token=T&aktion=status&fahrzeug=N` | `SKODA;OK=..;SOC=..;TANK=..;REICHW=..;KM=..;VERR=..;TUEREN=..;FENSTER=..;KOFFER=..;HAUBE=..;LICHT=..;KLIMA=..;ZIELTEMP=..;AUSSEN=..;WARN=..;ERREICH=..;BEWEG=..;ZUEND=..;ZUHAUSE=..;HEIMENTF=..;EMPFEHLUNG=..;AUSFAELLE=..;ZAEHLER=..;ALTER=..;STANDHZ=..;STANDHZMODUS=..;STANDHZDAUER=..;STANDHZZIEL=..` (seit 0.9.57 stehen `AUSSEN`, `WARN`, `ERREICH`, `ZUEND` immer auf „-“; die vier `STANDHZ`-Felder seit 0.9.58) |
 | `?token=T&aktion=laden&fahrzeug=N` | `LADEN;OK=..;SOC=..;LAEDT=..;LADEKW=..;TEMPO=..;RESTMIN=..;LADEGR=..;KABEL=..;REICHWBAT=..;ALTER=..` |
 | `?token=T&aktion=wartung&fahrzeug=N` | `WARTUNG;OK=..;INSPTAGE=..;INSPKM=..;OELTAGE=..;OELKM=..;KM=..;WARN=..;ALTER=..` (seit 0.9.57 tragen nur `KM`, `OK`, `ALTER` Werte, die übrigen „-“) |
 | `?token=T&aktion=position&fahrzeug=N` | `POSITION;OK=..;BREITE=..;LAENGE=..;ZUHAUSE=..;HEIMENTF=..;ALTER=..`, dazu `ADRESSE;<Anschrift>` in einer zweiten Zeile |
@@ -1516,6 +1527,7 @@ statt ihrer darf überall auch die Fahrgestellnummer stehen
 | `?token=T&aktion=laden_start` / `laden_stop` | Ladevorgang starten/anhalten |
 | `?token=T&aktion=ladegrenze&prozent=80` | Ladegrenze setzen (50–100 in Zehnerschritten) |
 | `?token=T&aktion=lueftung_start` / `lueftung_stop` | Standlüftung |
+| `?token=T&aktion=standheizung_start&fahrzeug=N&dauer=30&modus=HEATING&temp=21` / `standheizung_stop` | Standheizung (seit 0.9.58; `dauer` 1–60 Minuten, `modus` HEATING oder VENTILATION, `temp` – jeder Parameter darf fehlen; nur mit S-PIN und „Befehle mit S-PIN erlauben“, wenn das Fahrzeug die S-PIN verlangt) |
 | `?token=T&aktion=zieltemperatur`, `scheibe_ein`, `scheibe_aus`, `wecken` | seit 0.9.57 entfallen: `SET;OK=0;GRUND=ENTFALLEN` (HTTP 410) |
 | `?token=T&aktion=abruf` | sofort abrufen statt auf den Takt zu warten |
 
@@ -1545,8 +1557,8 @@ Antwort auf den Befehl.
 
 ## Was das Plugin nicht kann
 
-* **Ver- und Entriegeln.** Bewusst nicht eingebaut. Es verlangt die S-PIN und
-  lässt sich ohne Fahrzeug nicht verantwortungsvoll erproben.
+* **Ver- und Entriegeln.** Bewusst nicht eingebaut. Es lässt sich ohne
+  Fahrzeug nicht verantwortungsvoll erproben.
 * **Reifendruck.** Die Bibliothek liefert ihn nicht — es gibt nur die
   Warnleuchten-Kategorie `TIRE`, keinen Zahlenwert. Ein erfundener Wert wäre
   schlimmer als keiner.

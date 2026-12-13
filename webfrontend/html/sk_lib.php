@@ -208,8 +208,8 @@ function sk_vorgaben()
         'ansage_ausfall'       => 1,
         /* Gruppe 41 (0.9.34): Hausform - dieselben Werte wie VORGABEN in bin/skoda.py, alles ab Werk aus.
          * endpunkt_ein: neue Anlagen 0 (Gateway V2 und Befehlsbruecke); beim Update setzt postinstall.sh 1,
-         * wenn der Schluessel fehlt (Bestand nutzt den HTTP-Weg). Skoda kennt keine eingreifenden Befehle,
-         * deshalb kein zweiter Haken (befehle_mqtt_steuern). */
+         * wenn der Schluessel fehlt (Bestand nutzt den HTTP-Weg). Seit 0.9.58 der zweite Haken
+         * befehle_mqtt_steuern fuer die Standheizung. */
         'befehle_mqtt_ein'      => 0,
         'endpunkt_ein'          => 0,
         // B5: Fahrzeug fuer die Vorklimatisierung (bis 0.9.33 fest "1").
@@ -239,6 +239,8 @@ function sk_vorgaben()
         'vorklima_min_soc'       => 20,
         'vorklima_nur_kabel'     => 0,
         'ansage_kabel_vergessen' => 1,
+        'spin_befehle_ein'       => 0,
+        'befehle_mqtt_steuern'   => 0,
         'tts'            => ansage_werk_block(),     // Stamm 1.3.2: ab Werk an, nur fuer einen nie gespeicherten Block
         'ansage_regeln' => ansage_regeln_vorgaben(),
         'ansage_token_herkunft' => array(),
@@ -350,6 +352,8 @@ function sk_regeln()
         'vorklima_min_soc'       => array('ganz', 0, 100),
         'vorklima_nur_kabel'     => array('schalt'),
         'ansage_kabel_vergessen' => array('schalt'),
+        'spin_befehle_ein'       => array('schalt'),
+        'befehle_mqtt_steuern'   => array('schalt'),
     );
 }
 
@@ -1087,18 +1091,51 @@ function sk_log_zeile($text)
  * Zugangsdaten.
  *
  * Eigene Datei mit Rechten 0600, nicht in der Konfiguration, die die
- * Oberflaeche anzeigt. Passwort und S-PIN werden nie zurueckgegeben - nur
- * ihre Laenge.
+ * Oberflaeche anzeigt. Passwort, Schluessel und S-PIN werden nie zurueckgegeben -
+ * nur Laenge bzw. ob eine S-PIN eingetragen und gueltig ist.
  */
 function sk_zugang()
 {
     $z = sk_json_lesen(sk_paths()['zugang']);
+    $spin = array_key_exists('spin', $z) ? $z['spin'] : '';
     return array(
         'email'       => isset($z['email']) ? (string) $z['email'] : '',
         'laenge'      => isset($z['passwort']) ? strlen((string) $z['passwort']) : 0,
         'schluessel'  => isset($z['api_schluessel']) && is_string($z['api_schluessel'])
                          ? strlen(trim($z['api_schluessel'])) : 0,
+        'spin'        => $spin !== '' && $spin !== null,
+        'spin_gueltig' => sk_spin_pruefen($spin),
     );
+}
+
+/** S-PIN der MySkoda-App: genau 4 Ziffern. */
+function sk_spin_pruefen($w)
+{
+    return is_string($w) && preg_match('/^[0-9]{4}\z/', $w) === 1;
+}
+
+/** Entfernt nur die S-PIN, aus Datei und Zweitschrift. */
+function sk_zugang_spin_loeschen()
+{
+    $p = sk_paths();
+    $ok = true;
+    foreach (array($p['zugang'], $p['zugang_sicherung']) as $f) {
+        if (!is_file($f)) {
+            continue;
+        }
+        $z = sk_json_lesen($f);
+        if (!array_key_exists('spin', $z)) {
+            continue;
+        }
+        unset($z['spin']);
+        clearstatcache(true, $f);
+        $laenge = (int) @filesize($f);
+        if ($laenge > 0) {
+            @file_put_contents($f, str_repeat('0', $laenge));
+        }
+        $ok = sk_json_schreiben($f, $z, 0600) && $ok;
+    }
+    return $ok;
 }
 
 /** API-Schluessel der MySkoda Public API: druckbare Zeichen ohne Leerzeichen. Das Format nennt Skoda nicht. */
@@ -1139,13 +1176,8 @@ function sk_zugang_alt_loeschen()
  * Genau dieser Fehler hat im ACTi-Plugin 21 vergebliche Anmeldeversuche
  * verursacht.
  */
-/* Ohne S-PIN, und das mit Absicht (0.9.11): das Plugin bietet weder Ver-
- * noch Entriegeln an, und nur dafuer verlangt MySkoda sie. Ein
- * Geheimnis, das nichts bewirkt, ist reines Risiko - es lag dauerhaft
- * auf der Platte und wanderte bei jedem Upgrade in eine Zweitschrift
- * daneben. Ein vorhandener Wert wird beim Speichern MIT ENTFERNT: der
- * neue Inhalt kennt den Schluessel nicht mehr. */
-function sk_zugang_speichern($email, $passwort, $schluessel = null)
+/* Seit 0.9.58 wieder mit S-PIN (Standheizung); wie der Schluessel: leer heisst behalten. */
+function sk_zugang_speichern($email, $passwort, $schluessel = null, $spin = null)
 {
     $p = sk_paths();
     if (!is_dir($p['configdir'])) {
@@ -1160,9 +1192,15 @@ function sk_zugang_speichern($email, $passwort, $schluessel = null)
         'api_schluessel' => ($schluessel !== null && $schluessel !== '')
                       ? $schluessel
                       : (isset($alt['api_schluessel']) ? $alt['api_schluessel'] : ''),
+        'spin'     => ($spin !== null && $spin !== '')
+                      ? $spin
+                      : (isset($alt['spin']) ? $alt['spin'] : ''),
     );
     if ($neu['email'] === '' && $neu['passwort'] === '') {
         unset($neu['email'], $neu['passwort']);
+    }
+    if ($neu['spin'] === '') {
+        unset($neu['spin']);
     }
     // Rechte VOR dem Inhalt, und ueber eine Nebendatei: hier steht ein
     // Passwort im Klartext, und "schreiben, dann chmod" laesst die Datei fuer
@@ -1171,7 +1209,7 @@ function sk_zugang_speichern($email, $passwort, $schluessel = null)
 }
 
 /**
- * Loescht Benutzername, Passwort und S-PIN restlos.
+ * Loescht alle Zugangsdaten (Schluessel, S-PIN, fruehere Anmeldung) restlos.
  *
  * Warum das eine eigene Funktion und einen eigenen Schalter braucht:
  * sk_zugang_speichern() behaelt ein leeres Passwortfeld absichtlich bei -
@@ -1621,6 +1659,9 @@ function sk_befehle()
         'ladegrenze'     => array('TEST.K_LADEGRENZE',  'SK_BEF.LADEGRENZE',  'prozent', 1),
         'lueftung_start' => array('TEST.K_LUEFT_EIN',   'SK_BEF.LUEFT_EIN',   '',        1),
         'lueftung_stop'  => array('TEST.K_LUEFT_AUS',   'SK_BEF.LUEFT_AUS',   '',        1),
+        /* 0.9.58: ohne Knopf im Reiter Test (Eingriff, S-PIN) */
+        'standheizung_start' => array('TEST.K_STANDHZ_EIN', 'SK_BEF.STANDHZ_EIN', '',    0),
+        'standheizung_stop'  => array('TEST.K_STANDHZ_AUS', 'SK_BEF.STANDHZ_AUS', '',    0),
         'abruf'          => array('TEST.K_ABRUF',       'SK_BEF.ABRUF',       '',        1),
     );
 }
@@ -1989,6 +2030,7 @@ function sk_mqtt_ohne_retain()
         'vorklima',
         /* Nachtrag 4 (29.10.2026): Restminuten der Klimatisierung - eine Restzeit. */
         'klima_restzeit_min',
+        'standheizung_restzeit_min',
     );
 }
 
@@ -2072,6 +2114,11 @@ function sk_mqtt_themen()
          * (fluechtig; -1 ohne Aussage, 0 erreicht). */
         'fahrzeugN/klima_restzeit_min' => 'SK_MQTT.KLIMA_RESTZEIT',
         'fahrzeugN/kontingent'        => 'SK_MQTT.KONTINGENT',
+        /* 0.9.58: Standheizung (Zustaende behalten, Restminuten fluechtig) */
+        'fahrzeugN/standheizung_an'   => 'SK_MQTT.STANDHZ_AN',
+        'fahrzeugN/standheizung_dauer_s' => 'SK_MQTT.STANDHZ_DAUER',
+        'fahrzeugN/standheizung_zieltemperatur' => 'SK_MQTT.STANDHZ_ZIEL',
+        'fahrzeugN/standheizung_restzeit_min' => 'SK_MQTT.STANDHZ_REST',
         /* Das Lebenszeichen der Befehlsbruecke (nur mit "Befehle ueber MQTT annehmen"). */
         'status/befehle'              => 'SK_MQTT.STATUS_BEFEHLE',
         /* Texte. Sie werden nur gesendet, wenn sie etwas enthalten: eine
@@ -2080,6 +2127,8 @@ function sk_mqtt_themen()
         'fahrzeugN/ladezustand'       => 'SK_MQTT.LADEZUSTAND',
         'fahrzeugN/klima_zustand'     => 'SK_MQTT.KLIMAZUSTAND',
         'fahrzeugN/adresse'           => 'SK_MQTT.ADRESSE',
+        'fahrzeugN/standheizung_zustand' => 'SK_MQTT.STANDHZ_ZUSTAND',
+        'fahrzeugN/standheizung_modus' => 'SK_MQTT.STANDHZ_MODUS',
     );
 }
 
@@ -2202,6 +2251,11 @@ function sk_status_felder()
         'ZAEHLER'   => array('',    'SK_FELD.ZAEHLER',    0, 999),
         'ALTER'     => array('s',   'SK_FELD.ALTER',      0, 999999),
         'OK'        => array('',    'SK_FELD.OK',         0, 1),
+        /* 0.9.58: hinter ALTER angehaengt */
+        'STANDHZ'      => array('',       'SK_FELD.STANDHZ',      0, 1),
+        'STANDHZMODUS' => array('',       'SK_FELD.STANDHZMODUS', 0, 2),
+        'STANDHZDAUER' => array('s',      'SK_FELD.STANDHZDAUER', 0, 86400),
+        'STANDHZZIEL'  => array('&deg;C', 'SK_FELD.STANDHZZIEL',  10, 30),
     );
 }
 
@@ -2953,7 +3007,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
         'ansage_regeln' => sicherung_block(array_keys(ansage_regeln_vorgaben())) + array(
             'pruefen' => function ($w) { $g = ''; return ansage_regeln_wert($w, $g) === null ? sk_t('EINST.SICH_REGELN') : ''; },
             'wandeln' => function ($w) { $g = ''; return ansage_regeln_wert($w, $g); }),
-        'zugang' => sicherung_block(array('email', 'passwort', 'api_schluessel')),
+        'zugang' => sicherung_block(array('email', 'passwort', 'api_schluessel', 'spin')),
     );
     /* Jeder einfache Wert wird in der Normalform von sk_wert_pruefen() gespeichert (Zahl als Zahl, Text
      * ohne Rand), wie bis 0.9.45. */
@@ -2964,7 +3018,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
      * nicht; sie behalten den Wert dieser Anlage, und die Meldung nennt sie. Seit 0.9.46 ebenso empf_alter (seit
      * 0.9.15): eine Sicherung von 0.9.13 oder 0.9.14 wurde bis 0.9.45 deshalb als unvollstaendig abgewiesen
      * (gemessen 12.11.2026 mit Werkzeuge/sicherung_pruefstand.py an 0.9.45). */
-    foreach (array_merge(sk_ansage_neue_schluessel(), sk_neue_schluessel_0934(), array('empf_alter', 'vins')) as $s) {
+    foreach (array_merge(sk_ansage_neue_schluessel(), sk_neue_schluessel_0934(), array('empf_alter', 'vins', 'spin_befehle_ein', 'befehle_mqtt_steuern')) as $s) {
         if (!isset($schluessel[$s])) { $schluessel[$s] = array(); }
         $schluessel[$s]['fehlt'] = 'behalten';
     }
@@ -2972,7 +3026,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
         'kennzeichen' => 'skodaconnect',
         'hinweis' => 'Einstellungen des LoxBerry-Plugins Skoda Connect. Enthaelt das '
                    . 'Aktionstoken dieser Anlage'
-                   . ($mit_zugang ? ' UND den API-Schluessel der MySkoda Public API' : '')
+                   . ($mit_zugang ? ' UND den API-Schluessel der MySkoda Public API samt S-PIN, falls eingetragen' : '')
                    . ' - wie ein Passwort behandeln. Die Sprechtoken der Sprachausgabe sind nie enthalten.',
         /* Die Fassung im Kopf kommt wie bis 0.9.45 aus sk_fassung(): LoxBerry selbst (Plugin-Datenbank ueber
          * LBSystem::pluginversion()), sonst plugin.cfg - keine fuenfte Stelle neben den vier, die
@@ -3033,6 +3087,7 @@ function sk_sicherung_zugang_jetzt()
         'email'    => isset($z['email']) ? (string) $z['email'] : '',
         'passwort' => isset($z['passwort']) ? (string) $z['passwort'] : '',
         'api_schluessel' => isset($z['api_schluessel']) ? (string) $z['api_schluessel'] : '',
+        'spin'     => isset($z['spin']) ? (string) $z['spin'] : '',
     );
 }
 
@@ -3060,6 +3115,14 @@ function sk_sicherung_zugang_lesen($w)
     $email = null;
     $pw = null;
     $schl = null;
+    $spin = null;
+    if (array_key_exists('spin', $w)) {
+        if (!is_string($w['spin']) || ($w['spin'] !== '' && !sk_spin_pruefen($w['spin']))) {
+            $mangel[] = sprintf(sk_t('EINST.SICH_WERT'), 'zugang.spin');
+        } else {
+            $spin = $w['spin'];
+        }
+    }
     if (array_key_exists('api_schluessel', $w)) {
         if (!is_string($w['api_schluessel']) || ($w['api_schluessel'] !== '' && !sk_schluessel_pruefen($w['api_schluessel']))) {
             $mangel[] = sprintf(sk_t('EINST.SICH_WERT'), 'zugang.api_schluessel');
@@ -3081,7 +3144,7 @@ function sk_sicherung_zugang_lesen($w)
         }
     }
     return $mangel ? array(null, $mangel)
-        : array(array('email' => $email, 'passwort' => $pw, 'api_schluessel' => $schl), array());
+        : array(array('email' => $email, 'passwort' => $pw, 'api_schluessel' => $schl, 'spin' => $spin), array());
 }
 
 /**
@@ -3595,7 +3658,7 @@ function sk_fahrzeug_suchen(array $alle, $schluessel)
 function sk_befehl_muster()
 {
     return array('fahrzeug' => '/^([0-9]{1,2}|[A-Za-z0-9]{17})$/', 'temp' => '/^[0-9]{1,2}([.,][05])?$/',
-                 'prozent' => '/^[0-9]{1,3}$/');
+                 'prozent' => '/^[0-9]{1,3}$/', 'dauer' => '/^[0-9]{1,3}$/', 'modus' => '/^(HEATING|VENTILATION)$/');
 }
 
 /**
@@ -3603,8 +3666,8 @@ function sk_befehl_muster()
  * die Befehlsbruecke (Bauvorschrift G41 G2, Regeln/07 Abschnitt 3a). Pruefreihenfolge
  * wie der Endpunkt bis 0.9.33 (dort inline): Aktion bekannt -> Muster -> Fahrzeug im
  * Abbild (ausser abruf) -> Zusatzwert vorhanden (TEMP_FEHLT/PROZENT_FEHLT, C5: die
- * Anfrage vor dem Dienst) -> Steuerung -> Dienst laeuft -> Einreihen. Skoda kennt
- * keine eingreifenden Befehle (kein zweiter Haken) und keine Gleichwert-Bremse in PHP:
+ * Anfrage vor dem Dienst) -> Steuerung -> Dienst laeuft -> Einreihen. Den zweiten Haken
+ * der Standheizung prueft die Bruecke, die S-PIN der Dienst; keine Gleichwert-Bremse in PHP:
  * die Entprellung des Dienstes (gleicher Befehl, gleicher Wert binnen 'entprellung' s)
  * und die Stundenbremse gelten danach fuer alle Wege gemeinsam (eine Warteschlange).
  * HTTP wartet auf den Dienst wie bisher; MQTT wartet nie (Quittung "uebergeben", E3).
@@ -3638,7 +3701,8 @@ function sk_befehl_annehmen($aktion, array $param, $fahrzeug, $quelle)
     $w = function ($k) use ($param) {
         return (isset($param[$k]) && is_scalar($param[$k])) ? (string) $param[$k] : '';
     };
-    foreach (array('fahrzeug' => $fahrzeug, 'temp' => $w('temp'), 'prozent' => $w('prozent')) as $k => $v) {
+    foreach (array('fahrzeug' => $fahrzeug, 'temp' => $w('temp'), 'prozent' => $w('prozent'),
+                   'dauer' => $w('dauer'), 'modus' => $w('modus')) as $k => $v) {
         if ($v !== '' && !preg_match($muster[$k], $v)) {
             return $raus('PARAMETER', 400, array('FEHLER;OK=0;GRUND=PARAMETER',
                 'Der Wert von ' . $k . ' passt nicht ins erlaubte Muster.'));
@@ -3669,6 +3733,20 @@ function sk_befehl_annehmen($aktion, array $param, $fahrzeug, $quelle)
                 'Skoda nimmt die Ladegrenze nur von 50 bis 100 in Zehnerschritten an.'));
         }
         $befehl['prozent'] = (int) $w('prozent');
+    } elseif ($aktion === 'standheizung_start') {
+        if ($w('dauer') !== '') {
+            if ((int) $w('dauer') < 1 || (int) $w('dauer') > 60) {
+                return $raus('DAUER_UNZULAESSIG', 400, array('SET;OK=0;GRUND=DAUER_UNZULAESSIG',
+                    'Die Dauer der Standheizung ist in ganzen Minuten von 1 bis 60 anzugeben.'));
+            }
+            $befehl['dauer'] = (int) $w('dauer');
+        }
+        if ($w('modus') !== '') {
+            $befehl['modus'] = $w('modus');
+        }
+        if ($w('temp') !== '') {
+            $befehl['temp'] = str_replace(',', '.', $w('temp'));
+        }
     }
     $cfg = sk_config();
     if (empty($cfg['steuerung_ein'])) {

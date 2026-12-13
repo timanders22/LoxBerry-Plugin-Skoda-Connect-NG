@@ -11,9 +11,9 @@
  * UDP 11884 ist im Heimnetz ohne Anmeldung erreichbar), und schaltende Befehle wirken nur zusammen mit
  * "Schreibende Befehle zulassen" (steuerung_ein).
  *
- * Einen zweiten Haken gibt es nicht: Skoda Connect kennt keine eingreifenden Befehle (weder Ver- noch
- * Entriegeln, weder Hupe noch Licht - MySkoda verlangt dafuer die S-PIN, die das Plugin seit 0.9.11 nicht mehr
- * fuehrt). Regeln/07 :307 "eingreifend ... nur hinter eigenem Haken" trifft nicht zu (wie Renault NG 2.1.20).
+ * Seit 0.9.58 ist die Standheizung eingreifend (Regeln/07 Abschnitt 3a): sie wirkt nur mit dem zweiten Haken
+ * "Eingreifende Befehle auch ueber MQTT annehmen" (befehle_mqtt_steuern) UND "Befehle mit S-PIN erlauben"
+ * (spin_befehle_ein), beide ab Werk aus - wie Audi und VW.
  *
  * Quittungsart "uebergeben" (E3): die Bruecke wartet nie - angenommen heisst, der Befehl liegt in der
  * Warteschlange des Dienstes. Der Dienst prueft danach ein zweites Mal (Steuerung, Entprellung gleicher Werte,
@@ -56,6 +56,7 @@ $sk_tun = function ($wie) {
 $sk_fest = function ($a) { return function ($w) use ($a) { return array($a, array()); }; };
 $sk_mit = function ($a, $feld) { return function ($w) use ($a, $feld) { return array($a, array($feld => $w)); }; };
 $sk_schalter = function ($an, $aus) { return function ($w) use ($an, $aus) { return array($w === '1' ? $an : $aus, array()); }; };
+$sk_eingreifend = array('standheizung' => true, 'standheizung_minuten' => true);
 /* Name => array(Art, sperre_s|null fuer die Vorgabe 60, Titel in Loxone, Kachel, Zusatz, Aufruf) */
 $sk_def = array(
     'auffrischen'    => array('puls', null, 'Skoda Werte abfragen (MQTT)', 'BEFEHL.K_AUFFRISCHEN', array(), $sk_fest('abruf')),
@@ -67,11 +68,13 @@ $sk_def = array(
     'scheibe'        => array('schalter', 0, 'Skoda Scheibenheizung (MQTT)', 'BEFEHL.K_SCHEIBE', array(), $sk_schalter('scheibe_ein', 'scheibe_aus')),
     'lueftung'       => array('schalter', 0, 'Skoda Standlüftung (MQTT)', 'BEFEHL.K_LUEFTUNG', array(), $sk_schalter('lueftung_start', 'lueftung_stop')),
     'wecken'         => array('puls', null, 'Skoda Fahrzeug wecken (MQTT)', 'BEFEHL.K_WECKEN', array(), $sk_fest('wecken')),
+    'standheizung'   => array('schalter', null, 'Skoda Standheizung (MQTT)', 'BEFEHL.K_STANDHZ', array(), $sk_schalter('standheizung_start', 'standheizung_stop')),
+    'standheizung_minuten' => array('ganz', null, 'Skoda Standheizung ein für Minuten (MQTT)', 'BEFEHL.K_STANDHZ_MIN', array('min' => 1, 'max' => 60), $sk_mit('standheizung_start', 'dauer')),
 );
 $sk_befehle_mqtt = array();
 foreach (array('' => '', '{nr}/' => ' Fahrzeug N') as $sk_vor => $sk_zus) {
     foreach ($sk_def as $sk_name => $sk_d) {
-        $sk_e = array('art' => $sk_d[0], 'eingreifend' => false,
+        $sk_e = array('art' => $sk_d[0], 'eingreifend' => isset($sk_eingreifend[$sk_name]),
                       'titel' => $sk_zus === '' ? $sk_d[2] : preg_replace('/^Skoda /', 'Skoda Fahrzeug N ', $sk_d[2]),
                       'kachel' => $sk_d[3], 'quittung' => 'uebergeben', 'tun' => $sk_tun($sk_d[5]));
         if ($sk_d[1] !== null) {
@@ -98,13 +101,14 @@ return array(
         $p = trim((string) $c['mqtt_topic'], '/ ');
         return array('praefix'     => $p === '' ? 'skoda' : $p,
                      'annehmen'    => !empty($c['befehle_mqtt_ein']),
-                     'eingreifend' => false,
+                     'eingreifend' => !empty($c['befehle_mqtt_steuern']) && !empty($c['spin_befehle_ein']),
                      'mqtt_ein'    => !empty($c['mqtt_ein']));
     },
     'protokoll' => function ($stufe, $text) {
         // 0.9.36: bb_log() setzt "Befehlsbruecke: " schon vor den Text - bis 0.9.35 stand es doppelt (Nachzug 01.11.2026, wie MGiSmart 1.1.30).
         sk_log_zeile(($stufe === 'INFO' ? '' : $stufe . ' ') . $text);
     },
+    'zweiter_haken' => 'befehle_mqtt_steuern',
     'teile' => array('nr' => '[2-9]'),
     'befehle' => $sk_befehle_mqtt,
 );
