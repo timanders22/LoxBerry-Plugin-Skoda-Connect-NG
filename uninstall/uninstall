@@ -84,6 +84,12 @@ case "$3" in
         fi ;;
 esac
 
+# plugininstall.pl ruft beim Entfernen jedes data/system/uninstall/<name>* auf; $2 ist der Name des entfernten Plugins.
+if [ -n "$2" ] && [ "$2" != "skodaconnect" ]; then
+    echo "<INFO> Deinstallation von '$2' - dieses Skript gehoert zu 'skodaconnect' und tut nichts."
+    exit 0
+fi
+
 PDIR=$3                      # Installationsordner des Plugins
 [ -n "$PDIR" ] || PDIR="skodaconnect"
 # ---------- Die Wurzel: GELESEN, nicht geraten ----------

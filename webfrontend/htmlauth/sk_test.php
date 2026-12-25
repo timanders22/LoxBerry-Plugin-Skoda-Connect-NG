@@ -476,6 +476,8 @@ function sk_pruefungen($netz = true)
     }
     list($sk_sfs, $sk_sft) = sk_sammel_lage($cfg);
     $zeilen[] = sk_pruefzeile($sk_sfs, sk_t('EINST.F_HAUS_FAHRZEUG'), sk_e($sk_sft));
+    list($sk_sb_ok, $sk_sb_satz) = schaubild_pruefzeile(require __DIR__ . '/schaubild_linie.php');
+    $zeilen[] = sk_pruefzeile($sk_sb_ok ? 1 : 0, sk_t('SCHAUBILD.PRUEFUNG'), sk_e($sk_sb_satz));
     $sk_vz = sk_vorklima_pruefzeile($cfg);
     if ($sk_vz !== null) {
         $zeilen[] = sk_pruefzeile($sk_vz[0] === 2 ? -1 : (int) $sk_vz[0], sk_t('HAUS.VK_FRAGE'), sk_e($sk_vz[1]));

@@ -15,6 +15,9 @@
  * Kompatibel mit PHP 7.4 und PHP 8.x (LoxBerry 3.x/4.x).
  */
 
+require_once __DIR__ . '/eingaben.php';
+eingaben_pruefen(array('tts_ziel_art' => 1, 'tts_ziel_ein' => 1, 'tts_ziel_laut' => 1, 'tts_ziel_loeschen' => 1,
+    'tts_ziel_sprache' => 1, 'tts_ziel_wo' => 1));
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
 
 /* Bibliothek einbinden. Sie liegt unter webfrontend/html/, weil der
@@ -54,12 +57,13 @@ if ($sk_p['home'] !== '' && is_file($sk_p['home'] . '/libs/phplib/loxberry_syste
  * dem Absenden auf Einstellungen zurueckspringt. */
 $sk_reiter = array(
     'settings' => sk_t('REITER.EINSTELLUNGEN'),
+    'schaubild' => sk_t('SCHAUBILD.REITER'),
     'mqtt'     => 'MQTT',
     'loxone'   => sk_t('REITER.LOXONE'),
     'test'     => sk_t('REITER.TEST'),
     'log'      => sk_t('REITER.LOG'),
 );
-$sk_muster = '/^tab-(' . implode('|', array_keys($sk_reiter)) . ')$/';
+$sk_muster = '/^tab-(' . implode('|', array_keys($sk_reiter)) . ')\z/';
 $sk_tab = 'tab-settings';
 if (preg_match($sk_muster, sk_post('activetab'))) {
     $sk_tab = sk_post('activetab');
@@ -364,7 +368,7 @@ if ($sk_post && isset($_POST['vorlage_befehle'])) {
 }
 if ($sk_post && isset($_POST['vorlage'])) {
     $sk_nr = (isset($_POST['vorlage']) && is_string($_POST['vorlage'])
-              && preg_match('/^[0-9]{1,2}$/', sk_post('vorlage')))
+              && preg_match('/^[0-9]{1,2}\z/', sk_post('vorlage')))
         ? (int) $_POST['vorlage'] : 1;
     /* Die ART kommt seit 0.9.13 dazu. Bis dahin gab es genau eine Vorlage -
      * fuer 'status', fest auf Fahrzeug 1 -, obwohl es fuer laden, wartung und
@@ -1049,6 +1053,15 @@ if ($sk_post && isset($_POST['sk_zurueck'])) {
     }
 }
 
+$sk_sb = require __DIR__ . '/schaubild_linie.php';
+$sk_sb_felder = sk_formfeld() . '<input data-role="none" type="hidden" name="activetab" value="tab-schaubild">';
+if (!$sk_ist_post) { schaubild_abruf($sk_sb, $sk_sb_felder); }
+if ($sk_post && isset($_POST['action']) && $_POST['action'] === 'schaubild') {
+    list($sk_sb_ok, $sk_sb_satz) = schaubild_absenden($sk_sb, $_POST);
+    if ($sk_sb_ok) { $sk_meldungen[] = sk_e($sk_sb_satz); } else { $sk_fehler[] = sk_e($sk_sb_satz); }
+    $sk_tab = 'tab-schaubild';
+}
+
 /* ==================================================================
  * PRG: JEDER POST ENDET MIT EINER UMLEITUNG (O1, Durchgang 01.10.2026)
  * ==================================================================
@@ -1142,7 +1155,7 @@ $sk_logzeilen = is_file($sk_p['log']) ? sk_log_ende($sk_p['log'], 400) : array()
 /* Welcher Tag im Verlauf? Rein lesend ueber GET - deshalb ohne Formular und
    ohne Merkmal; der Wachposten deckt nur schreibende Zweige ab. */
 $sk_verlauftag = (isset($_GET['tag']) && is_string($_GET['tag'])
-                  && preg_match('/^[0-9]{8}$/', (string) $_GET['tag']))
+                  && preg_match('/^[0-9]{8}\z/', (string) $_GET['tag']))
     ? (string) $_GET['tag'] : date('Ymd');
 
 $sk_rahmen = class_exists('LBWeb', false);
@@ -1190,7 +1203,14 @@ if ($sk_rahmen) {
 .sm-pre { background: #f4f4f4; border: 1px solid #ccc; padding: 10px; font-size: 0.85em;
     overflow: auto; margin: 8px 0; white-space: pre-wrap; }
 .sm-knopfreihe { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 4px; align-items: stretch; }
-.sm-knopfreihe form { margin: 0; display: flex; }
+.sm-knopfreihe form { margin: 0; display: flex; flex-wrap: wrap; gap: 10px; max-width: 100%; }
+.sm-knopfreihe form > label, .sm-knopfreihe form > input { align-self: center; }
+@media (max-width: 640px) {
+    .sm-wrap .sm-knopfreihe .sm-btn, .sm-wrap a.sm-btn, .sm-wrap button.sm-btn { min-width: 0; max-width: 100%; box-sizing: border-box; white-space: normal; flex-shrink: 1; }
+    .sm-wrap select[data-role], .sm-wrap textarea[data-role], .sm-wrap input[data-role] { max-width: 100%; box-sizing: border-box; }
+    .sm-wrap label { white-space: normal; }
+    .sm-wrap code, .sm-wrap .sm-mono { overflow-wrap: anywhere; }
+}
 .sm-wrap .sm-knopfreihe .sm-btn, .sm-wrap a.sm-btn, .sm-wrap button.sm-btn {
     flex: 0 0 auto; min-width: 250px; text-align: center; display: inline-flex;
     align-items: center; justify-content: center; line-height: 1.25;
@@ -1371,6 +1391,7 @@ if ($sk_rahmen) {
 <?php /* 0.9.43: ausgeschrieben statt als Schleife (Hausregeln 9 und 13, "Reiterleiste als Schleife") - gleiche Ausgabe. */ ?>
 <div class="sm-tabs">
 	<a class="sm-tab<?= $sk_tab === 'tab-settings' ? ' sm-active' : '' ?>" data-ziel="tab-settings" href="index.php?form=settings"><?= sk_e($sk_reiter['settings']) ?></a>
+	<a class="sm-tab<?= $sk_tab === 'tab-schaubild' ? ' sm-active' : '' ?>" data-ziel="tab-schaubild" href="index.php?form=schaubild"><?= sk_e($sk_reiter['schaubild']) ?></a>
 	<a class="sm-tab<?= $sk_tab === 'tab-mqtt' ? ' sm-active' : '' ?>" data-ziel="tab-mqtt" href="index.php?form=mqtt"><?= sk_e($sk_reiter['mqtt']) ?></a>
 	<a class="sm-tab<?= $sk_tab === 'tab-loxone' ? ' sm-active' : '' ?>" data-ziel="tab-loxone" href="index.php?form=loxone"><?= sk_e($sk_reiter['loxone']) ?></a>
 	<a class="sm-tab<?= $sk_tab === 'tab-test' ? ' sm-active' : '' ?>" data-ziel="tab-test" href="index.php?form=test"><?= sk_e($sk_reiter['test']) ?></a>
@@ -1667,6 +1688,12 @@ if ($sk_x3) { ?>
     <button data-role="none" class="sm-btn sm-b-aktion" type="submit" name="sk_zurueck" value="1"><?= sk_e(sk_t('EINST.K_ZURUECK')) ?></button>
   </form>
 </div>
+</div>
+
+<!-- ================= Reiter: Schaubild ================= -->
+<div class="sm-seite<?= $sk_tab === 'tab-schaubild' ? ' sm-active' : '' ?>" id="tab-schaubild">
+<h2><?= sk_e(sk_t('SCHAUBILD.REITER')) ?></h2>
+<?= schaubild_reiter_html($sk_sb, $sk_sb_felder) ?>
 </div>
 
 <!-- ================= Reiter: MQTT ================= -->
@@ -2733,6 +2760,7 @@ foreach (array('befehle_start.log', 'cron.err') as $sk_ld) {
 	zeige(<?= json_encode($sk_tab) ?>);
 })();
 </script>
+<script src="beschriftung.js?v=<?= (int) @filemtime(__DIR__ . '/beschriftung.js') ?>" defer></script>
 <?php
 if ($sk_rahmen) {
     LBWeb::lbfooter();

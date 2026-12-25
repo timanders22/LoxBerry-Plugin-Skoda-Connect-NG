@@ -33,6 +33,7 @@ require_once __DIR__ . '/meldung.php';     // Statusmeldungen an SignalBot (seit
  * Hausherrn 12.11.2026): Einstellungen sichern und zurueckspielen nach denselben Regeln wie in den
  * anderen Linien. Die Beschreibung dieser Linie steht in sk_sicherung_beschreibung(). */
 require_once __DIR__ . '/sicherung.php';
+require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 0.9.54, Regeln/07)
 require_once __DIR__ . '/uhrabgleich.php';   // gemeinsames Uhrmodul (Frage 95), Abschrift von Werkzeuge/gemeinsam/uhrabgleich.php
 
@@ -243,6 +244,7 @@ function sk_vorgaben()
         'befehle_mqtt_steuern'   => 0,
         'tts'            => ansage_werk_block(),     // Stamm 1.3.2: ab Werk an, nur fuer einen nie gespeicherten Block
         'ansage_regeln' => ansage_regeln_vorgaben(),
+        'schaubild'      => schaubild_vorgaben(),
         'ansage_token_herkunft' => array(),
         'aktionstoken'   => '',
         'wartezeit'      => 8,
@@ -657,6 +659,11 @@ function sk_config_lage()
             $s4_g = '';
             $s4_r = ansage_regeln_wert($w, $s4_g);
             if ($s4_r !== null) { $cfg['ansage_regeln'] = $s4_r; } else { $abgewiesen[] = 'ansage_regeln'; }
+            continue;
+        }
+        if ($k === 'schaubild') {
+            list($cfg['schaubild'], $sk_sbf) = schaubild_block($w);
+            if ($sk_sbf) { $abgewiesen[] = 'schaubild'; }
             continue;
         }
         if ($k === 'ansage_token_herkunft') {
@@ -3007,6 +3014,7 @@ function sk_sicherung_beschreibung($mit_zugang = false)
         'ansage_regeln' => sicherung_block(array_keys(ansage_regeln_vorgaben())) + array(
             'pruefen' => function ($w) { $g = ''; return ansage_regeln_wert($w, $g) === null ? sk_t('EINST.SICH_REGELN') : ''; },
             'wandeln' => function ($w) { $g = ''; return ansage_regeln_wert($w, $g); }),
+        'schaubild' => schaubild_sicherung_knoten(array('t' => 'sk_t')),
         'zugang' => sicherung_block(array('email', 'passwort', 'api_schluessel', 'spin')),
     );
     /* Jeder einfache Wert wird in der Normalform von sk_wert_pruefen() gespeichert (Zahl als Zahl, Text

@@ -6,7 +6,7 @@ und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
 Klimatisierung, Ladevorgang, Ladegrenze, Standlüftung und Standheizung
 schalten.
 
-> **Fassung 0.9.58 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
+> **Fassung 0.9.59 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
 > sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
 > ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
@@ -16,6 +16,14 @@ schalten.
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.59
+
+- **Berichtigt – Entfernen eines anderen Plugins:** LoxBerry ruft beim Entfernen eines Plugins auch die Entfernungsskripte der Plugins auf, deren Name gleich beginnt. Dieses Plugin prüft jetzt, ob es selbst gemeint ist, und tut sonst nichts.
+- **Neu – Reiter Schaubild:** Er zeigt jedes Fahrzeug von oben mit Türen, Fenstern und Ladekabel, den Ladestand mit Ladegrenze und Reichweite und den Verlauf der letzten sieben Tage; die Ladegrenze lässt sich im Verlauf ziehen. Dazu kommen der Ablauf des API-Schlüssels und die Anfragen der letzten Stunde. Schalten aus dem Schaubild ist ab Werk aus, die Haken für schreibende Befehle und Befehle mit S-PIN gelten weiter; der Probelauf zeigt, was gesendet würde. Darunter stehen die letzten 20 Befehle mit Quelle und Ergebnis.
+- Beschriftungen sind mit ihrem Eingabefeld verbunden: Ein Klick auf den Text setzt den Cursor in das Feld, und ein Vorleseprogramm nennt es.
+- Kommt ein Eingabewert als Liste statt als Text, antwortet das Plugin mit „400“ und einer Erklärung statt mit einer PHP-Meldung.
+- Reiter *Test*: Ist ein Eintrag der Sprachausgabe ungültig, nennt die Prüfzeile ihn samt Grund. Bisher stand dort nur, dass die Ansage aus ist.
 
 ## Neu in 0.9.58
 
