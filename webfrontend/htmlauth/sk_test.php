@@ -670,9 +670,10 @@ function sk_formulare_lesen()
     if ($q === false) {
         return null;
     }
+    preg_match_all('/<' . 'form\b.*?<\/form>/s', $q, $je);
     return array(
         'formulare' => preg_match_all('/<' . 'form\b[^>]*method\s*=\s*"post"/i', $q),
-        'merkmal'   => preg_match_all('/sk_formfeld\s*\(/', $q),
+        'merkmal'   => count(preg_grep('/sk_formfeld\s*\(/', $je[0])),
         'activetab' => preg_match_all('/name\s*=\s*"activetab"/', $q),
     );
 }

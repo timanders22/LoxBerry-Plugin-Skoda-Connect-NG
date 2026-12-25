@@ -6,7 +6,7 @@ und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
 Klimatisierung, Ladevorgang, Ladegrenze, Standlüftung und Standheizung
 schalten.
 
-> **Fassung 0.9.59 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
+> **Fassung 0.9.60 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
 > sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
 > ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
@@ -16,6 +16,10 @@ schalten.
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.60
+
+- **Berichtigt:** Im Reiter *Test* war die Zeile zum Schutzmerkmal der Formulare rot, obwohl jedes Formular eines trägt. Gezählt wird jetzt je Formular statt über die ganze Seite.
 
 ## Neu in 0.9.59
 
