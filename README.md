@@ -6,7 +6,7 @@ und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
 Klimatisierung, Ladevorgang, Ladegrenze, Standlüftung und Standheizung
 schalten.
 
-> **Fassung 0.9.60 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
+> **Fassung 0.9.61 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
 > sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
 > ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
@@ -16,6 +16,10 @@ schalten.
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.61
+
+- **LoxBerry-Healthcheck:** Ist der API-Schlüssel hinterlegt, aber keine VIN eingetragen, meldet das Plugin eine Warnung mit genau diesem Grund. Bisher stand dort „kein gelungener Abruf“, und nach einer Stunde wurde daraus ein Fehler samt LoxBerry-Benachrichtigung. In diesem Fall verlangt der Healthcheck auch keine Haken im MQTT-Gateway V2.
 
 ## Neu in 0.9.60
 

@@ -4061,6 +4061,7 @@ function sk_gesund_urteil(array $f)
     $f += array('eingerichtet' => false, 'soll' => false, 'pid' => 0, 'start_alter_s' => -1, 'leben_alter_s' => -1,
                 'takt_s' => 300, 'erfolg_alter_s' => -1, 'fehler_folge' => 0, 'fahrzeuge' => 0, 'mqtt_ein' => false,
                 'gateway' => array(), 'broker_fehler' => null, 'v2' => array(null, ''), 'bruecke_soll' => false,
+                'vin_fehlt' => false,
                 'bruecke_laeuft' => null);
     if (!$f['eingerichtet']) {
         return array(6, 'nicht eingerichtet - Zugangsdaten im Reiter Einstellungen eintragen');
@@ -4098,7 +4099,10 @@ function sk_gesund_urteil(array $f)
     $e_eff = $seit_start ? $s0 : $e;
     $folge = (int) $f['fehler_folge'] > 0 ? sprintf(' (%d Fehlversuche in Folge)', (int) $f['fehler_folge']) : '';
     $satz = $seit_start ? 'seit dem Start vor %d min kein gelungener Abruf' : 'letzter gelungener Abruf vor %d min';
-    if ($e_eff < 0) {
+    $ohne_vin = $f['vin_fehlt'] && $pid > 0;
+    if ($ohne_vin) {
+        $setze(4, 'keine VIN eingetragen - im Reiter Einstellungen eintragen, die MySkoda Public API nennt die Fahrzeuge nicht');
+    } elseif ($e_eff < 0) {
         $setze(4, 'noch kein gelungener Abruf' . $folge);
     } elseif ($e_eff > max(3600, 6 * $takt)) {
         $setze(3, sprintf($satz, (int) round($e_eff / 60)) . $folge);
@@ -4116,7 +4120,7 @@ function sk_gesund_urteil(array $f)
     if ($f['broker_fehler'] === true) {
         $setze(4, 'keine Verbindung zum MQTT-Broker - Haus-Themen (Abfahrt, Anwesenheit, Strompreis) kommen nicht an');
     }
-    if (is_array($f['v2']) && isset($f['v2'][0]) && $f['v2'][0] === 0) {
+    if (!$ohne_vin && is_array($f['v2']) && isset($f['v2'][0]) && $f['v2'][0] === 0) {
         $setze(4, 'Gateway V2: ' . (isset($f['v2'][1]) ? (string) $f['v2'][1] : ''));
     }
     if ($f['bruecke_soll'] && $f['bruecke_laeuft'] === false) {
@@ -4167,6 +4171,7 @@ function sk_gesund_fakten(array $cfg)
     $f['fahrzeuge'] = isset($lox['fahrzeuge']) && is_array($lox['fahrzeuge']) ? count($lox['fahrzeuge']) : 0;
     $f['fehler_folge'] = ($zu_frisch && isset($zu['fehler_folge']) && is_numeric($zu['fehler_folge']))
         ? (int) $zu['fehler_folge'] : 0;
+    $f['vin_fehlt'] = trim(isset($cfg['vins']) ? (string) $cfg['vins'] : '') === '' && !sk_vins_vorschlag();
     $f['mqtt_ein'] = !empty($cfg['mqtt_ein']);
     $f['gateway'] = sk_mqtt_zustand();
     $f['broker_fehler'] = null;
