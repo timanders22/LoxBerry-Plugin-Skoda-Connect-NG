@@ -127,6 +127,7 @@ if ($sk_roh_takt > 0 && $sk_roh_takt < 300) {
     sk_log_zeile('Gespeicherter Abruftakt ' . $sk_roh_takt . ' s liegt unter 300 s; es gelten 300 s.');
 }
 $sk_heil = sk_config_heilen();
+sk_zugang_heilen();
 $sk_heilkasten = array();
 if ($sk_heil['aktion'] === 'zweitschrift') {
     $sk_heilkasten[] = array('sm-warnung', sprintf(sk_t('ALLG.KONFIG_AUS_ZWEITSCHRIFT'),

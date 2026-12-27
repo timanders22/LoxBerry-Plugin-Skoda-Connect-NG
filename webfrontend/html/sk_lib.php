@@ -36,6 +36,7 @@ require_once __DIR__ . '/sicherung.php';
 require_once __DIR__ . '/schaubild.php';
 require_once __DIR__ . '/haus_bereiche.php';     // gemeinsame Bereiche unter haus/ (seit 0.9.54, Regeln/07)
 require_once __DIR__ . '/uhrabgleich.php';   // gemeinsames Uhrmodul (Frage 95), Abschrift von Werkzeuge/gemeinsam/uhrabgleich.php
+require_once __DIR__ . '/gesund.php';
 
 
 /* Den LoxBerry-Wurzelordner ohne festen Systempfad bestimmen.
@@ -546,7 +547,7 @@ function sk_json_lage($pfad)
         return array(array(), 'kaputt');
     }
     $roh = trim((string) $roh);
-    if ($roh === '' || $roh === '{}') {
+    if (in_array($roh, array('', '{}', '[]'), true)) {
         return array(array(), 'leer');
     }
     $d = json_decode($roh, true);
@@ -607,6 +608,14 @@ function sk_tts_melden(array $e)
     if ($alt === $kz) { return; }
     if ($kz !== '') { sk_log('Ansage: ' . implode(' ', sk_tts_saetze($e))); }
     @file_put_contents($merk, $kz);
+}
+
+/** true: sk_config_lage() laesst auch den Vermerk zur Ansage weg (Healthcheck). */
+function sk_nur_lesen($setzen = null)
+{
+    static $an = false;
+    if ($setzen !== null) { $an = (bool) $setzen; }
+    return $an;
 }
 
 function sk_config()
@@ -709,7 +718,7 @@ function sk_config_lage()
         $abgewiesen[] = 'temp_min';
         $abgewiesen[] = 'temp_max';
     }
-    sk_tts_melden($sk_tts_lage);     // Frage 77: einmal je Aenderung ins Protokoll
+    if (!sk_nur_lesen()) { sk_tts_melden($sk_tts_lage); }     // Frage 77: einmal je Aenderung ins Protokoll
     $GLOBALS['sk_cfg_speicher'] = array(
         'cfg'        => $cfg,
         'tts_lage'   => $sk_tts_lage,     // Frage 59
@@ -1121,11 +1130,76 @@ function sk_spin_pruefen($w)
     return is_string($w) && preg_match('/^[0-9]{4}\z/', $w) === 1;
 }
 
+/** Eine Datei Byte fuer Byte und unteilbar kopieren; die Rechte stehen vor dem Inhalt. */
+function sk_kopie_geschuetzt($von, $nach, $rechte = 0600)
+{
+    $inhalt = @file_get_contents($von);
+    if ($inhalt === false) {
+        return false;
+    }
+    $tmp = $nach . '.tmp.' . getmypid();
+    $fh = @fopen($tmp, 'c');
+    if ($fh === false) {
+        return false;
+    }
+    @chmod($tmp, $rechte);
+    $ok = ftruncate($fh, 0) && (@fwrite($fh, $inhalt) === strlen($inhalt));
+    fflush($fh);
+    fclose($fh);
+    if (!$ok || !@rename($tmp, $nach)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+/** Die Zweitschrift der Zugangsdaten nachziehen, aber nie mit einem Stand, dem ein dort stehendes Geheimnis fehlt. */
+function sk_zugang_zweitschrift(array $neu)
+{
+    $p = sk_paths();
+    $alt = sk_json_lesen($p['zugang_sicherung']);
+    $hat = function ($d, $k) { return isset($d[$k]) && is_scalar($d[$k]) && trim((string) $d[$k]) !== ''; };
+    $etwas = false;
+    foreach (array('api_schluessel', 'passwort', 'spin') as $k) {
+        if ($hat($alt, $k) && !$hat($neu, $k)) {
+            sk_log_zeile('Die Zweitschrift der Zugangsdaten bleibt auf dem vorigen Stand, weil im neuen ' . $k . ' fehlt.');
+            return;
+        }
+        $etwas = $etwas || $hat($neu, $k);
+    }
+    if ($etwas) {
+        sk_kopie_geschuetzt($p['zugang'], $p['zugang_sicherung']);
+    }
+}
+
+/** Fehlende, leere oder beschaedigte zugang.json aus der Zweitschrift zurueckholen. Nur aus der Oberflaeche rufen. */
+function sk_zugang_heilen()
+{
+    $p = sk_paths();
+    clearstatcache(true, $p['zugang']);
+    $lage = gesund_konfig_lage($p['zugang']);
+    if (($lage !== 0 && $lage !== 2) || gesund_konfig_lage($p['zugang_sicherung']) !== 1 || sk_upgrade_laeuft()) {
+        return false;
+    }
+    if (!is_dir($p['configdir'])) {
+        @mkdir($p['configdir'], 0775, true);
+    }
+    if ($lage === 2 && !is_file($p['zugang'] . '.kaputt')) {
+        sk_kopie_geschuetzt($p['zugang'], $p['zugang'] . '.kaputt');
+    }
+    $ok = sk_kopie_geschuetzt($p['zugang_sicherung'], $p['zugang']);
+    sk_log_zeile($ok
+        ? 'Die Zugangsdaten fehlten oder waren unlesbar und wurden aus der Zweitschrift wiederhergestellt.'
+        : 'Die Zugangsdaten fehlen oder sind unlesbar und liessen sich aus der Zweitschrift nicht wiederherstellen.');
+    return $ok;
+}
+
 /** Entfernt nur die S-PIN, aus Datei und Zweitschrift. */
 function sk_zugang_spin_loeschen()
 {
     $p = sk_paths();
     $ok = true;
+    @unlink($p['zugang'] . '.kaputt');
     foreach (array($p['zugang'], $p['zugang_sicherung']) as $f) {
         if (!is_file($f)) {
             continue;
@@ -1156,6 +1230,7 @@ function sk_zugang_alt_loeschen()
 {
     $p = sk_paths();
     $ok = true;
+    @unlink($p['zugang'] . '.kaputt');
     foreach (array($p['zugang'], $p['zugang_sicherung']) as $f) {
         if (!is_file($f)) {
             continue;
@@ -1212,7 +1287,11 @@ function sk_zugang_speichern($email, $passwort, $schluessel = null, $spin = null
     // Rechte VOR dem Inhalt, und ueber eine Nebendatei: hier steht ein
     // Passwort im Klartext, und "schreiben, dann chmod" laesst die Datei fuer
     // die Dauer des Schreibens mit den Vorgaben der umask stehen.
-    return sk_json_schreiben($p['zugang'], $neu, 0600);
+    if (!sk_json_schreiben($p['zugang'], $neu, 0600)) {
+        return false;
+    }
+    sk_zugang_zweitschrift($neu);
+    return true;
 }
 
 /**
@@ -1240,7 +1319,7 @@ function sk_zugang_loeschen()
 {
     $p = sk_paths();
     $ok = true;
-    foreach (array($p['zugang'], $p['zugang_sicherung']) as $f) {
+    foreach (array($p['zugang'], $p['zugang_sicherung'], $p['zugang'] . '.kaputt') as $f) {
         if (!is_file($f)) {
             continue;
         }
@@ -1523,9 +1602,11 @@ function sk_dienst_pid()
     return 0;
 }
 
+/** Soll der Dienst laufen? Ja auch nach einem gescheiterten Start (Merker aus bin/dienst.sh). */
 function sk_dienst_soll()
 {
-    return is_file(sk_paths()['datadir'] . '/soll_laufen') ? 1 : 0;
+    $d = sk_paths()['datadir'];
+    return is_file($d . '/soll_laufen') || is_file($d . '/start_gescheitert') ? 1 : 0;
 }
 
 /**
@@ -1961,7 +2042,7 @@ function sk_mqtt_zustand()
     $auto = $hol('Gatewayautostart', 'gatewayautostart');
     return array(
         'gefunden'   => 1,
-        'autostart'  => in_array((string) $auto, array('1', 'true'), true) ? 1 : 0,
+        'autostart'  => gesund_autostart($auto) ? 1 : 0,
         /* Die FASSUNG des MQTT-Gateways, ab Werk 1. Sie entscheidet, was der
          * Anwender eintragen muss: unter V1 jedes Thema von Hand, ab V2
          * erscheint die Themengruppe von selbst in den Subscriptions.
@@ -3336,7 +3417,9 @@ function sk_schluessel_ablauf()
 {
     $d = sk_kontingent_lesen();
     $t = isset($d['schluessel_ablauf']) && is_numeric($d['schluessel_ablauf']) ? (int) $d['schluessel_ablauf'] : 0;
-    return $t > 0 ? $t : 0;
+    // Zugangsdaten seither gespeichert: Das Datum kann zum vorigen Schluessel gehoeren.
+    $veraltet = !empty($d['schluessel_stand']) && (int) $d['schluessel_stand'] < (int) @filemtime(sk_paths()['zugang']);
+    return $t > 0 && !$veraltet ? $t : 0;
 }
 
 function sk_schluessel_tage($ablauf)
@@ -3530,62 +3613,16 @@ function sk_v2_haken($cfg = null)
     return $aus;
 }
 
-/** Die angehakten Datenpunkte aus subscriptions.json (Rein): Id => noncached. null = unlesbar. Abschrift mg_v2_abos(). */
+/** Die angehakten Themen des MQTT-Gateways V2 (gesund.php): Thema => Noncached, null = nicht lesbar. */
 function sk_v2_abos($daten)
 {
-    if (!is_array($daten)) {
-        return null;
-    }
-    $liste = array();
-    foreach (array('Subscriptions', 'subscriptions') as $s) {
-        if (isset($daten[$s]) && is_array($daten[$s])) {
-            $liste = $daten[$s];
-            break;
-        }
-    }
-    $abo = array();
-    foreach ($liste as $e) {
-        if (!is_array($e)) {
-            continue;
-        }
-        $id = '';
-        foreach (array('Id', 'id', 'Topic', 'topic') as $k) {
-            if (isset($e[$k]) && is_string($e[$k])) {
-                $id = $e[$k];
-                break;
-            }
-        }
-        if ($id === '') {
-            continue;
-        }
-        $nc = false;
-        foreach (array('Noncached', 'noncached') as $k) {
-            if (isset($e[$k])) {
-                $nc = ($e[$k] === true || in_array(strtolower(trim((string) $e[$k])), array('1', 'true', 'yes', 'on'), true));
-            }
-        }
-        $abo[$id] = $nc;
-    }
-    return $abo;
+    return gesund_abos($daten);
 }
 
-/** Soll gegen Ist (Rein): array(1|0, fehlt[], noncached_falsch[], da, soll). Abschrift mg_v2_haken_abgleich(). */
+/** Soll gegen Ist (gesund.php): array(1|0, fehlt, noncached_fehlt, noncached_zu_viel, angehakt, soll). */
 function sk_v2_haken_abgleich(array $soll, array $abo)
 {
-    $fehlt = array();
-    $nc = array();
-    $da = 0;
-    foreach ($soll as $e) {
-        if (!array_key_exists($e['thema'], $abo)) {
-            $fehlt[] = $e['name'];
-            continue;
-        }
-        $da++;
-        if ((bool) $abo[$e['thema']] !== (bool) $e['noncached']) {
-            $nc[] = $e['name'] . ($e['noncached'] ? ' (Noncached fehlt)' : ' (Noncached zu viel)');
-        }
-    }
-    return array(($fehlt || $nc) ? 0 : 1, $fehlt, $nc, $da, count($soll));
+    return gesund_haken_abgleich($soll, $abo);
 }
 
 /**
@@ -3628,14 +3665,17 @@ function sk_v2_haken_lage($cfg = null, $soll = null, $abo = false, $fassung = nu
     if ($abo === null) {
         return array(2, sk_t('PRUEF.V2_UNKLAR'));
     }
-    list($ok, $fehlt, $nc, $da, $zahl) = sk_v2_haken_abgleich($soll, $abo);
+    list($ok, $fehlt, $nc_fehlt, $nc_zuviel, $da, $zahl) = sk_v2_haken_abgleich($soll, $abo);
     $txt = sprintf(sk_t('PRUEF.V2_ZAHL'), $da, $zahl);
     if ($fehlt) {
         $txt .= ' ' . sprintf(sk_t('PRUEF.V2_FEHLT'), implode(', ', array_slice($fehlt, 0, 12))
             . (count($fehlt) > 12 ? ' ...' : ''));
     }
-    if ($nc) {
-        $txt .= ' ' . sprintf(sk_t('PRUEF.V2_NC'), implode(', ', $nc));
+    if ($nc_fehlt) {
+        $txt .= ' ' . gesund_t('HAKEN_NC', gesund_aufzaehlung($nc_fehlt));
+    }
+    if ($nc_zuviel) {
+        $txt .= ' ' . gesund_t('HAKEN_NC_ZUVIEL', gesund_aufzaehlung($nc_zuviel));
     }
     return array($ok, $txt);
 }
@@ -4042,153 +4082,66 @@ function sk_vorklima_pruefzeile($cfg = null)
 }
 
 
-/* ---------------- Healthcheck (Nachtrag 29.10.2026, bin/healthcheck) ---------------- */
+/* ---------------- Healthcheck (bin/healthcheck, gesund.php) ---------------- */
 
-/**
- * Das Urteil des LoxBerry-Healthchecks (bin/healthcheck), rein - Form von Renault NG 2.1.20
- * (rn_gesund_urteil/rn_gesund_fakten). Regeln/03 :73 (Skala 3 Fehler, 4 Warnung, 5 in Ordnung, 6 Hinweis),
- * Regeln/04 :809 (nie auf einen einzelnen Abruf: geurteilt wird ueber das ALTER von Lebenszeichen und letztem
- * gelungenem Abruf), Regeln/04 :826 (ein Text nennt nur Zustaende, die in derselben Verzweigung gemessen sind).
- * $f: eingerichtet (bool), soll (bool, Sollmerker), pid (int; 0 = kein Prozess des Plugins - gefunden ueber
- * /proc/<pid>/cmdline, die PID-Datei allein genuegt nicht), start_alter_s (int, -1 = unbekannt),
- * leben_alter_s (int, -1 = keins), takt_s (int), erfolg_alter_s (int, -1 = noch nie), fehler_folge (int),
- * fahrzeuge (int), mqtt_ein (bool), gateway (array gefunden/autostart/udpport), broker_fehler (bool|null,
- * null = keine Aussage), v2 (array(lage, Text)), bruecke_soll (bool), bruecke_laeuft (bool|null).
- * Rueckgabe array(status, Text); der Text traegt keine Zugangsdaten, VIN, Kennzeichen oder Fahrzeugnamen.
- */
-function sk_gesund_urteil(array $f)
+/** Die Fakten fuer den Healthcheck (gesund.php); schreibt nichts, kein Netz. */
+function sk_gesund_lage()
 {
-    $f += array('eingerichtet' => false, 'soll' => false, 'pid' => 0, 'start_alter_s' => -1, 'leben_alter_s' => -1,
-                'takt_s' => 300, 'erfolg_alter_s' => -1, 'fehler_folge' => 0, 'fahrzeuge' => 0, 'mqtt_ein' => false,
-                'gateway' => array(), 'broker_fehler' => null, 'v2' => array(null, ''), 'bruecke_soll' => false,
-                'vin_fehlt' => false,
-                'bruecke_laeuft' => null);
-    if (!$f['eingerichtet']) {
-        return array(6, 'nicht eingerichtet - Zugangsdaten im Reiter Einstellungen eintragen');
-    }
-    $pid = (int) $f['pid'];
-    if (!$f['soll'] && $pid <= 0) {
-        return array(6, 'Abrufdienst angehalten (so eingestellt, kein Fehler) - Start im Reiter Einstellungen');
-    }
-    $befunde = array();
-    $status = 5;
-    $setze = function ($s, $t) use (&$status, &$befunde) {
-        if ($s < $status) {
-            $status = $s;
-        }
-        $befunde[] = $t;
-    };
-    $takt = max(60, (int) $f['takt_s']);
-    if ($pid <= 0) {
-        $setze(3, 'Abrufdienst soll laufen, es laeuft aber keiner');
-    } else {
-        $a = (int) $f['leben_alter_s'];
-        $g = max(600, 3 * $takt);
-        if ($a < 0) {
-            $setze(4, 'Abrufdienst laeuft, hat aber noch kein Lebenszeichen geschrieben');
-        } elseif ($a > $g) {
-            $setze(3, sprintf('Abrufdienst laeuft, meldet sich aber seit %d min nicht mehr (erwartet hoechstens %d min)',
-                (int) round($a / 60), (int) round($g / 60)));
-        }
-    }
-    /* Nach einem Neustart (auch cron.reboot) zaehlt die Zeit SEIT DEM START: ein Erfolg von vor dem Herunterfahren
-     * ist kein Befund ueber den laufenden Dienst. */
-    $e = (int) $f['erfolg_alter_s'];
-    $s0 = (int) $f['start_alter_s'];
-    $seit_start = $pid > 0 && $s0 >= 0 && ($e < 0 || $e > $s0);
-    $e_eff = $seit_start ? $s0 : $e;
-    $folge = (int) $f['fehler_folge'] > 0 ? sprintf(' (%d Fehlversuche in Folge)', (int) $f['fehler_folge']) : '';
-    $satz = $seit_start ? 'seit dem Start vor %d min kein gelungener Abruf' : 'letzter gelungener Abruf vor %d min';
-    $ohne_vin = $f['vin_fehlt'] && $pid > 0;
-    if ($ohne_vin) {
-        $setze(4, 'keine VIN eingetragen - im Reiter Einstellungen eintragen, die MySkoda Public API nennt die Fahrzeuge nicht');
-    } elseif ($e_eff < 0) {
-        $setze(4, 'noch kein gelungener Abruf' . $folge);
-    } elseif ($e_eff > max(3600, 6 * $takt)) {
-        $setze(3, sprintf($satz, (int) round($e_eff / 60)) . $folge);
-    } elseif ($e_eff > max(900, 3 * $takt)) {
-        $setze(4, sprintf($satz, (int) round($e_eff / 60)) . $folge);
-    }
-    if ($f['mqtt_ein']) {
-        $gw = is_array($f['gateway']) ? $f['gateway'] : array();
-        if (empty($gw['gefunden']) || empty($gw['udpport'])) {
-            $setze(4, 'MQTT eingeschaltet, aber kein MQTT-Gateway mit UDP-Eingang eingerichtet - es wird nichts gesendet');
-        } elseif (empty($gw['autostart'])) {
-            $setze(4, 'MQTT eingeschaltet, aber das MQTT-Gateway steht nicht auf Autostart');
-        }
-    }
-    if ($f['broker_fehler'] === true) {
-        $setze(4, 'keine Verbindung zum MQTT-Broker - Haus-Themen (Abfahrt, Anwesenheit, Strompreis) kommen nicht an');
-    }
-    if (!$ohne_vin && is_array($f['v2']) && isset($f['v2'][0]) && $f['v2'][0] === 0) {
-        $setze(4, 'Gateway V2: ' . (isset($f['v2'][1]) ? (string) $f['v2'][1] : ''));
-    }
-    if ($f['bruecke_soll'] && $f['bruecke_laeuft'] === false) {
-        $setze(4, 'Befehle ueber MQTT eingeschaltet, aber die Befehlsbruecke steht');
-    }
-    if (!$befunde) {
-        if ($seit_start) {
-            return array(5, sprintf('in Ordnung - Abrufdienst laeuft seit %d min, %d Fahrzeug(e), seit dem Start noch '
-                . 'kein gelungener Abruf', (int) round($s0 / 60), (int) $f['fahrzeuge']));
-        }
-        return array(5, sprintf('in Ordnung - Abrufdienst laeuft, %d Fahrzeug(e), letzter gelungener Abruf vor %d min',
-            (int) $f['fahrzeuge'], (int) round($e / 60)));
-    }
-    return array($status, implode('; ', $befunde));
-}
-
-/** Die Fakten des Healthchecks - nur lesend: kein Netz, kein Broker, keine Anmeldung, keine Datei, kein Protokoll. */
-function sk_gesund_fakten(array $cfg)
-{
-    clearstatcache();
     $p = sk_paths();
-    $jetzt = time();
-    $f = array();
-    $f['eingerichtet'] = (bool) sk_zugang_da();
-    $f['soll'] = (int) sk_dienst_soll() === 1;
-    $f['pid'] = (int) sk_dienst_pid();
-    /* Der Start des laufenden Dienstes: die PID-Datei, wenn sie genau diesen Prozess nennt. */
-    $start = 0;
-    $pf = $p['datadir'] . '/dienst.pid';
-    if ($f['pid'] > 0 && is_file($pf) && (int) trim((string) @file_get_contents($pf)) === $f['pid']) {
-        $start = (int) @filemtime($pf);
+    $d = $p['datadir'];
+    $cfg = sk_config();
+    $zg = sk_zugang();
+    $soll = sk_dienst_soll() === 1;
+    $laeuft = sk_dienst_pid() > 0;
+    $kaputt = is_file($p['zugang']) && gesund_json($p['zugang']) === null;
+    $zu = (array) gesund_json($d . '/zustand.json');
+    $lox = (array) gesund_json($d . '/loxone.json');
+    $wagen = isset($lox['fahrzeuge']) && is_array($lox['fahrzeuge']) ? $lox['fahrzeuge'] : array();
+    $vin = trim((string) $cfg['vins']) !== '' || sk_vins_vorschlag() !== '';
+    $vor = function ($ts) { return is_numeric($ts) && (int) $ts > 0 ? max(0, time() - (int) $ts) : -1; };
+    $seit = $laeuft ? gesund_dateialter($d . '/dienst.pid') : -1;
+    $zu_alter = $vor($zu['ts'] ?? 0);
+    $frisch = $laeuft && $zu_alter >= 0 && ($seit < 0 || $zu_alter <= $seit);     // vom laufenden Dienst geschrieben
+    $erfolg = $vor($lox['ts'] ?? 0);
+    $bereit = sk_zugang_da() && ($soll || $laeuft);
+    $ablauf = sk_schluessel_ablauf();
+    $abgewiesen = ($ablauf > 0 && $ablauf < time()) || ($frisch && !empty($zu['schluessel_gesperrt']));
+
+    $b = array(gesund_b_konfig($kaputt));
+    if (!sk_zugang_da()) {
+        $b[] = $kaputt ? null : gesund_b_einrichten(sk_t('GESUND.ZUGANG'));
+    } else {
+        $b[] = gesund_b_dienst($soll, $laeuft);
     }
-    $f['start_alter_s'] = $start > 0 ? max(0, $jetzt - $start) : -1;
-    $zu = json_decode((string) @file_get_contents($p['datadir'] . '/zustand.json'), true);
-    $zu = is_array($zu) ? $zu : array();
-    $zts = isset($zu['ts']) && is_numeric($zu['ts']) ? (int) $zu['ts'] : 0;
-    $zu_frisch = $zts > 0 && $zts >= $start;          // vom laufenden Dienst geschrieben, nicht von einem frueheren
-    $lox = json_decode((string) @file_get_contents($p['datadir'] . '/loxone.json'), true);
-    $lox = is_array($lox) ? $lox : array();
-    $f['takt_s'] = isset($cfg['intervall']) && is_numeric($cfg['intervall']) ? (int) $cfg['intervall'] : 300;
-    if ($zu_frisch && isset($zu['intervall']) && is_numeric($zu['intervall'])) {
-        $f['takt_s'] = (int) $zu['intervall'];
-    }
-    $lts = max($zts, $start);
-    $f['leben_alter_s'] = $lts > 0 ? max(0, $jetzt - $lts) : -1;
-    $ts = isset($lox['ts']) && is_numeric($lox['ts']) ? (int) $lox['ts'] : 0;
-    $f['erfolg_alter_s'] = $ts > 0 ? max(0, $jetzt - $ts) : -1;
-    $f['fahrzeuge'] = isset($lox['fahrzeuge']) && is_array($lox['fahrzeuge']) ? count($lox['fahrzeuge']) : 0;
-    $f['fehler_folge'] = ($zu_frisch && isset($zu['fehler_folge']) && is_numeric($zu['fehler_folge']))
-        ? (int) $zu['fehler_folge'] : 0;
-    $f['vin_fehlt'] = trim(isset($cfg['vins']) ? (string) $cfg['vins'] : '') === '' && !sk_vins_vorschlag();
-    $f['mqtt_ein'] = !empty($cfg['mqtt_ein']);
-    $f['gateway'] = sk_mqtt_zustand();
-    $f['broker_fehler'] = null;
-    if ($f['pid'] > 0 && $zu_frisch) {
-        $gr = (isset($zu['horcher']) && is_string($zu['horcher'])) ? trim($zu['horcher']) : '';
-        if (array_key_exists('horcher_verbunden', $zu)) {
-            $f['broker_fehler'] = $gr !== '' && empty($zu['horcher_verbunden']);
+    if ($bereit) {
+        $fehlt = $vin ? array() : array(sk_t('EINST.L_VINS'));
+        if (!empty($cfg['spin_befehle_ein']) && !$zg['spin_gueltig']) { $fehlt[] = sk_t('EINST.L_SPIN'); }
+        $b[] = gesund_b_fehlt($fehlt);
+        if ($abgewiesen) {
+            $b[] = array(3, sk_t('GESUND.SCHLUESSEL_ABGEWIESEN'));
+        } elseif ($ablauf > 0 && sk_schluessel_tage($ablauf) <= sk_schluessel_warntage()) {
+            $b[] = array(4, sprintf(sk_t('GESUND.SCHLUESSEL_LAEUFT_AB'), date('d.m.Y', $ablauf)));
         }
     }
-    $f['v2'] = sk_v2_haken_lage($cfg);
-    $f['bruecke_soll'] = !empty($cfg['befehle_mqtt_ein']);
-    $f['bruecke_laeuft'] = null;
-    if ($f['bruecke_soll'] && sk_bruecke_laden()) {
-        $l = sk_bruecke_lage();
-        $f['bruecke_laeuft'] = $l[0] === true;
+    if ($bereit && $laeuft) {
+        $takt = max(60, (int) ($frisch && !empty($zu['intervall']) ? $zu['intervall'] : $cfg['intervall']));
+        $grenze = max(3600, 6 * $takt);
+        $b[] = gesund_b_alter('LEBEN', $zu_alter, max(600, 3 * $takt), null, $seit);
+        $abruf = $vin ? gesund_b_alter('ABRUF', $erfolg, $grenze, max(900, 3 * $takt), $seit) : null;
+        $b[] = $abruf;
+        $stumm = array();
+        foreach ($vin && $abruf === null ? $wagen : array() as $nr => $w) {
+            $a = $vor($w['ts'] ?? 0);
+            $a = $a < 0 ? $seit : ($seit < 0 ? $a : min($a, $seit));
+            if (empty($w['ok']) && $a > $grenze) { $stumm[] = sprintf(sk_t('GESUND.FAHRZEUG'), (int) $nr); }
+        }
+        $b[] = gesund_b_stumm($stumm);
+        $getrennt = trim((string) ($zu['horcher'] ?? '')) !== '' && empty($zu['horcher_verbunden']);
+        $b[] = $frisch && $getrennt ? array(4, sk_t('GESUND.HAUS_THEMEN')) : null;
     }
-    return $f;
+    $mqtt = !empty($cfg['mqtt_ein']);
+    return array('bereit' => $bereit, 'befunde' => $b, 'gut' => gesund_gut('ABRUF', $erfolg),
+        'mqtt' => $mqtt ? 'udp' : '', 'haken' => $mqtt && $vin ? sk_v2_haken($cfg) : null);
 }
 
 /**

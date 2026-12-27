@@ -6,7 +6,7 @@ und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
 Klimatisierung, Ladevorgang, Ladegrenze, Standlüftung und Standheizung
 schalten.
 
-> **Fassung 0.9.61 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
+> **Fassung 0.9.62 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
 > sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
 > ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
@@ -16,6 +16,19 @@ schalten.
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.62
+
+- **Healthcheck in allen Plugins gleich:** Der Healthcheck läuft jetzt über ein gemeinsames Modul. Die Meldungen gibt es in Deutsch und Englisch, ein Fehler nennt den Namen des Plugins, und bricht die Selbstprüfung ab, steht das da statt eines Fragezeichens. Fehlende Haken im MQTT-Gateway V2 sind nur noch ein Hinweis, keine Warnung mehr.
+- **Healthcheck erkennt mehr:** Beschädigte Einstellungen und ein abgelaufener oder abgewiesener API-Schlüssel sind ein Fehler. Eine Warnung gibt es 14 Tage vor dem Ablauf des Schlüssels, bei fehlender S-PIN, wenn Befehle eingeschaltet sind, die sie brauchen, und wenn eines von mehreren Fahrzeugen nicht mehr antwortet.
+- Fehlt in der `general.json` die Angabe, ob das MQTT-Gateway von selbst startet (LoxBerry 3.0), gilt es jetzt wie bei LoxBerry selbst als eingeschaltet. Bisher meldete das Plugin dort zu Unrecht, das Gateway sei aus.
+- Lässt sich der Dienst nicht starten, meldet der Healthcheck das als Fehler und nicht als „angehalten“.
+- Fehlende oder beschädigte Zugangsdaten holt die Seite des Plugins beim Öffnen aus der Zweitschrift zurück.
+- Geänderte Zugangsdaten stehen sofort auch in der Zweitschrift, nicht erst nach dem nächsten Update.
+- Ist die Datei mit den Einstellungen oder den Zugangsdaten beim Update leer oder beschädigt, bleibt die Zweitschrift erhalten und die Angaben kommen aus ihr zurück. Bisher überschrieb das Update die Zweitschrift mit der leeren oder beschädigten Datei.
+- Während einer Aktualisierung fassen „Starten“ und „Neu starten“ den Dienst nicht an und sagen es. Die Installation startet ihn am Ende selbst, wenn er vorher lief; „Anhalten“ wirkt weiterhin und gilt auch danach.
+- Wird eine abgebrochene Aktualisierung wiederholt, etwa nach einem Stromausfall, kommen Einstellungen und Daten auf den Stand davor zurück.
+- Springt die Uhr des LoxBerry während einer Aktualisierung zurück, ruht der Hintergrundlauf trotzdem bis zu ihrem Ende. Bisher konnte er mitten in der Aktualisierung anlaufen.
 
 ## Neu in 0.9.61
 

@@ -277,6 +277,11 @@ if [ "$UPG_MARKE" = 1 ]; then   # Upgrade-Marke (upgrade_laeuft) lag beim Start
 fi
 # 0600 auch fuer skoda.json (C9): sie traegt das Aktionstoken.
 chmod 600 "$PCONFIG/zugang.json" "$PCONFIG/skoda.json"
+# Eine Zweitschrift aus lauter leeren Werten hielte der Healthcheck fuer verlorene Zugangsdaten.
+ZWZ="$BASE/config/plugins/$PFOLDER.backup.zugang.json"
+if [ -f "$ZWZ" ] && tr -d ' \t\r\n' < "$ZWZ" | grep -Eq '^\{("[a-z_]+":"",?)+\}$'; then
+    rm -f "$ZWZ"
+fi
 
 # ---------- endpunkt_ein beim Update (Gruppe 41, 0.9.34, Bauvorschrift G3) ----------
 # Neue Anlagen nehmen das MQTT-Gateway V2 und die Befehlsbruecke; dort ist der HTTP-Endpunkt ab Werk
@@ -605,7 +610,9 @@ sys.exit(0 if isinstance(d,dict) and ok("api_schluessel") else 1)' \
     # Die Schlusszeile richtet sich nach der Marke (I1): eine Neuinstallation
     # heisst nicht "Aktualisierung abgeschlossen".
     if [ "$UPG_MARKE" = 1 ]; then
-        if [ "$LIEF_VORHER" -eq 0 ]; then
+        if [ "$LIEF_VORHER" -eq 0 ] && [ -f "$PDATA/soll_laufen" ]; then
+            echo "<INFO> Der Dienst ist eingeschaltet, lief vor dem Update aber nicht - der Waechter startet ihn binnen einer Minute."
+        elif [ "$LIEF_VORHER" -eq 0 ]; then
             echo "<INFO> Der Dienst lief vor dem Update nicht und bleibt angehalten;"
             echo "<INFO> gestartet wird er im Reiter Einstellungen."
         fi

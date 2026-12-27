@@ -20,6 +20,8 @@
 # [upgrade_daten] upgrade_daten.sh (neben diesem Skript) den ganzen Datenordner.
 UPGD_ORDNER="$3"; UPGD_WURZEL="$5"
 [ -f "$(dirname "$0")/upgrade_daten.sh" ] || { echo "<FAIL> Der Baustein upgrade_daten.sh fehlt neben $(basename "$0") - das Paket ist unvollstaendig, nichts angefasst."; exit 2; }
+# [upgrade_daten] Einstellungen und Dienstmerker festhalten; nach einem abgebrochenen Update zuerst dessen Stand herstellen.
+. "$(dirname "$0")/upgrade_daten.sh" && upgrade_daten_anfang "$UPGD_ORDNER" "$UPGD_WURZEL" "$(dirname "$0")"
 
 ARGV3=$3
 ARGV5=$5
@@ -305,7 +307,9 @@ LIEF=0
 AUSGABE=""
 if [ -x "$DIENSTSH" ]; then
     "$DIENSTSH" status >/dev/null 2>&1 && LIEF=1
+    GESCHEITERT=$(cat "$PDATA/start_gescheitert" 2>/dev/null)
     AUSGABE=$("$DIENSTSH" stop 2>&1)
+    [ -z "$GESCHEITERT" ] || echo "$GESCHEITERT" > "$PDATA/start_gescheitert"
 fi
 rm -f "$PID"
 REST=$(eigene_dienste | tr '\n' ' ')
@@ -419,7 +423,7 @@ try:
         d = json.load(f)
 except Exception:
     sys.exit(1)
-sys.exit(0 if isinstance(d, dict) else 1)' "$1" 2>/dev/null
+sys.exit(3 if d in ({}, []) else 0 if isinstance(d, dict) else 1)' "$1" 2>/dev/null
 }
 CFGDIR="$BASE/config/plugins/$PFOLDER"
 for f in skoda.json zugang.json; do
@@ -430,6 +434,10 @@ for f in skoda.json zugang.json; do
     sk_rc=$?
     if [ "$sk_rc" = 1 ]; then
         echo "<WARNING> $f ist kein gueltiges JSON-Objekt - die vorhandene Zweitschrift bleibt unberuehrt ($ZIEL)."
+        continue
+    fi
+    if [ "$sk_rc" = 3 ]; then
+        echo "<INFO> $f enthaelt keine Einstellungen und wurde nicht gesichert."
         continue
     fi
     if [ "$sk_rc" = 2 ] && { [ -e "$ZIEL" ] || [ -L "$ZIEL" ]; }; then

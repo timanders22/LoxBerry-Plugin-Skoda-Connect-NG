@@ -32,6 +32,11 @@
 # Zurueckspielens der gesicherten Konfiguration und des Abraeumens einer S-PIN von 0.9.10.
 # ---------------------------------------------------------------------------
 
+# [upgrade_daten] Argumente des Installers festhalten und den Baustein laden; am Ende raeumt er den Stand
+# [upgrade_daten] fuer den Abbruchfall ab.
+UPGD_ORDNER="$3"; UPGD_WURZEL="$5"
+[ -f "$(dirname "$0")/upgrade_daten.sh" ] && . "$(dirname "$0")/upgrade_daten.sh"
+
 ARGV3=$3
 ARGV5=$5
 PFOLDER="${ARGV3:-skodaconnect}"
@@ -141,4 +146,6 @@ if [ -f "$BBSH" ] && [ ! -f "$MARKE" ]; then
 fi
 
 echo "<OK> postupgrade abgeschlossen."
+# [upgrade_daten] Alles ist zurueckgespielt: den Stand fuer den Abbruchfall abraeumen.
+if command -v upgrade_daten_fertig >/dev/null 2>&1; then upgrade_daten_fertig "$UPGD_ORDNER" "$UPGD_WURZEL"; fi
 exit 0

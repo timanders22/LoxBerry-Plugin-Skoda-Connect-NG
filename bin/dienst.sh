@@ -140,6 +140,8 @@ PLOG="$LBHOMEDIR/log/plugins/$PNAME"
 PCONFIG="$LBHOMEDIR/config/plugins/$PNAME"
 PID="$PDATA/dienst.pid"
 SOLL="$PDATA/soll_laufen"
+# Merker des gescheiterten Starts (Unixzeit) fuer Healthcheck und Reiter Test.
+GESCHEITERT="$PDATA/start_gescheitert"
 # Legt bin/skoda.py an, sobald die Bibliotheken geladen sind - SEIT 0.9.21.
 # Siehe starten(): erst dieser Merker beantwortet "ist er wirklich angelaufen".
 BEREIT="$PDATA/dienst.bereit"
@@ -354,6 +356,11 @@ ok = str(z.get("api_schluessel") or "").strip() != ""
 sys.exit(0 if ok else 1)' "$PCONFIG/zugang.json" "$LBHOMEDIR/config/plugins/$PNAME.backup.zugang.json" 2>/dev/null
 }
 
+start_gescheitert() {
+    mkdir -p "$PDATA" 2>/dev/null
+    { date +%s > "$GESCHEITERT"; } 2>/dev/null
+}
+
 starten() {
     # Die Marke steht VOR allem anderen: solange sie gilt, wird nichts
     # gestartet und nichts angelegt. Kein Fehler - der Minutentakt soll sich
@@ -362,7 +369,7 @@ starten() {
     # case-Verteiler, damit sie fuer 'start', 'restart' UND den Zweig
     # 'waechter' gilt - alle drei fuehren hierher.
     if upgrade_laeuft; then
-        echo "Eine Aktualisierung dieses Plugins laeuft - es wird nichts gestartet."
+        echo "Eine Aktualisierung dieses Plugins laeuft - jetzt wird nichts gestartet. Lief der Dienst vorher und wurde er seitdem nicht angehalten, startet ihn die Installation am Ende selbst; sonst danach erneut starten."
         return 0
     fi
     if ! sperre_nehmen 0; then
@@ -370,6 +377,7 @@ starten() {
         return 0
     fi
     if laeuft; then
+        rm -f "$GESCHEITERT" "$PDATA.upgrade_anfang/merker/"*
         echo "laeuft bereits (PID $(cat "$PID"))"
         return 0
     fi
@@ -379,11 +387,13 @@ starten() {
     if [ -n "$sk_waise" ]; then
         ordner_anlegen
         echo "$sk_waise" > "$PID"
+        rm -f "$GESCHEITERT" "$PDATA.upgrade_anfang/merker/"*
         echo "laeuft bereits (PID $sk_waise, ohne PID-Datei gefunden - PID-Datei nachgetragen)"
         return 0
     fi
     if [ ! -x "$PY" ]; then
         rm -f "$SOLL"
+        start_gescheitert
         echo "FEHLER: virtuelle Python-Umgebung fehlt ($PY). Plugin neu installieren."
         return 1
     fi
@@ -397,7 +407,7 @@ starten() {
     fi
     ordner_anlegen
     touch "$SOLL"
-    rm -f "$BEREIT"
+    rm -f "$BEREIT" "$GESCHEITERT" "$PDATA.upgrade_anfang/merker/"*
     # Die Ausgabe des Dienstes geht in die Startdatei, NICHT in das Protokoll:
     # dort schreibt allein der Handler des Programms. Beim Start gekappt, damit
     # sie nur die Ausgabe EINES Laufes sammelt und nicht unbegrenzt waechst.
@@ -443,6 +453,7 @@ starten() {
     # (17.09.2026): mit liegendem Sollmerker startete der Waechter den toten
     # Dienst bei jedem Lauf neu, jedes Mal mit einer Zeile im Protokoll.
     rm -f "$PID" "$SOLL" "$BEREIT"
+    start_gescheitert
     echo "FEHLER: Der Dienst hat sich nach $i Sekunden wieder beendet."
     echo "        Der Waechter holt ihn nicht zurueck, bis er von Hand gestartet wird."
     if [ -s "$LOGDATEI" ]; then
@@ -463,7 +474,8 @@ anhalten() {
         echo "FEHLER: Ein anderer Aufruf haelt die Startsperre seit 45 s - es wurde nichts angehalten."
         return 1
     fi
-    rm -f "$SOLL"
+    rm -f "$SOLL" "$GESCHEITERT"
+    [ -n "${UPGD_LAEUFT:-}" ] || rm -f "$PDATA.upgrade_anfang/merker/"* "$PDATA.upgrade_daten/daten/soll_laufen" "$PDATA.rettung/soll_laufen" "$PCONFIG.lief_vorher"
     # JEDER eigene Dienst, nicht nur der aus der PID-Datei (C3).
     SK_LISTE=$( { laeuft && cat "$PID"; eigene_dienste; } 2>/dev/null | sort -u | tr '\n' ' ')
     if [ -z "${SK_LISTE// /}" ]; then
@@ -527,7 +539,12 @@ anhalten() {
 case "$1" in
     start)   starten ;;
     stop)    anhalten ;;
-    restart) anhalten; sleep 1; starten ;;
+    restart)
+        if upgrade_laeuft; then
+            echo "Eine Aktualisierung dieses Plugins laeuft - der Dienst wurde nicht angefasst. Lief er vorher und wurde er seitdem nicht angehalten, startet ihn die Installation am Ende selbst; sonst danach erneut starten."
+            exit 0
+        fi
+        anhalten; sleep 1; starten ;;
     status)
         # Jeder eigene Dienst zaehlt (C3) - auch einer ohne PID-Datei.
         sk_alle=$(eigene_dienste | tr '\n' ' ')
