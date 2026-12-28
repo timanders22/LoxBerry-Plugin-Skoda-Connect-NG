@@ -212,9 +212,8 @@ fi
 
 if [ "$UPG_MARKE" = 1 ] && [ -d "$RETTUNG" ]; then
     ZURUECK=0
-    # ladekosten.json, ansage_sperre.json: Nachtrag 3 (29.10.2026), wie in preupgrade.sh.
-    for f in soll_laufen zustand.json ladungen.csv ladung_mitschrift.json vorklima.json ladekosten.json \
-             ansage_sperre.json; do
+    # ladekosten.json: Nachtrag 3 (29.10.2026), wie in preupgrade.sh.
+    for f in soll_laufen zustand.json ladungen.csv ladung_mitschrift.json vorklima.json ladekosten.json; do
         if [ -e "$RETTUNG/$f" ] && [ ! -e "$PDATA/$f" ]; then
             cp -p "$RETTUNG/$f" "$PDATA/$f" 2>/dev/null && ZURUECK=$((ZURUECK+1))
         fi

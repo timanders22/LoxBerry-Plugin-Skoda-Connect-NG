@@ -361,15 +361,13 @@ if [ -d "$PDATA" ]; then
     # Ladung, ueber die ein Update lief, -1 "mitschrift_fehlt".
     # Nachtrag 3 (29.10.2026, Bestandsaufnahme aller Laufzeitdateien): ladekosten.json (Kosten und
     # Preis der letzten Ladung je Fahrzeug - ohne sie stand nach einem Update bis zur naechsten
-    # Ladung -1 im retained Thema) und ansage_sperre.json (Wiederholsperre der Ansagen und
-    # Signal-Nachrichten, soll einen Neustart ueberstehen). Bewusst NICHT: sitzung.json (siehe
+    # Ladung -1 im retained Thema). Bewusst NICHT: sitzung.json (siehe
     # oben), loxone.json, cache.json, lebenszeichen, dienst.pid, dienst.bereit, .verlauf_ts_*,
     # meldebremse.json (Bremse fuer Protokollzeilen - nach einem Update darf eine Dauerstoerung
     # einmal neu im Protokoll stehen), befehle/ und antworten/ (ein Befehl von vor dem Update
     # soll danach nicht mehr laufen), aussentemp.json (kommt mit dem naechsten Wert ueber die
     # Bruecke), einmalmeldung.json, endpunktprobe.json, *_letzte.json.
-    for f in zustand.json ladungen.csv ladung_mitschrift.json vorklima.json ladekosten.json \
-             ansage_sperre.json; do
+    for f in zustand.json ladungen.csv ladung_mitschrift.json vorklima.json ladekosten.json; do
         [ -e "$PDATA/$f" ] || continue
         if ! { cp -p "$PDATA/$f" "$NEU/$f" 2>/dev/null && cmp -s "$PDATA/$f" "$NEU/$f"; }; then
             ZS_FEHL="$ZS_FEHL $f"

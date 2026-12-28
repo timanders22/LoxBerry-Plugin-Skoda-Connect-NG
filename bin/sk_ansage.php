@@ -106,6 +106,25 @@ if (is_array($sk_d) && isset($sk_d['frage']) && $sk_d['frage'] === 'regeln_heute
         . ';NACHT=' . (ansage_nachtruhe($sk_rg, time()) ? 1 : 0) . "\n";
     exit(0);
 }
+/* Die Frage des Dienstes, ob eine Ansage ueberhaupt jemand hoeren kann: Antwort EINE Zeile HOERBAR;AN=0|1, Rueckgabe 0. */
+if (is_array($sk_d) && isset($sk_d['frage']) && $sk_d['frage'] === 'hoerbar') {
+    $sk_kf = sk_config(false);
+    echo 'HOERBAR;AN=' . (ansage_hoerbar(sk_tts_von($sk_kf), sk_ansage_regeln($sk_kf), sk_ansage_k()) ? 1 : 0) . "\n";
+    exit(0);
+}
+/* "seit": der erste Versuch eines Auftrags. Blieb die Antwort aus, kommt er noch einmal; ging er schon hinaus oder wartet er im Modul,
+ * bleibt es dabei (Kennung SCHON). */
+$sk_seit = is_array($sk_d) && isset($sk_d['seit']) && is_int($sk_d['seit']) ? $sk_d['seit'] : 0;
+/* Die Frage des Dienstes nach sk_meld_nachholen(): nachholen 2 = die Stoerung wird gerade gelegt, 1 = sie haelt an, 0 = vorbei.
+ * Antwort EINE Zeile NACHHOLEN;WEG=<a, m, ma oder leer>;OFFEN=0|1 (1: eine Sperre haelt sie zurueck), Rueckgabe 0. */
+if (is_array($sk_d) && isset($sk_d['nachholen'], $sk_d['anlass'], $sk_d['nr']) && is_int($sk_d['nachholen']) && is_int($sk_d['nr'])
+    && is_string($sk_d['anlass']) && (isset(sk_ansage_anlaesse()[$sk_d['anlass']]) || array_key_exists($sk_d['anlass'], sk_meld_anlaesse()))) {
+    $sk_ns = $sk_d['anlass'] . '|' . $sk_d['nr'];
+    $sk_nw = sk_meld_nachholen($sk_ns, $sk_d['nachholen'], $sk_seit > 0 ? $sk_seit : time());
+    $sk_no = json_decode((string) @file_get_contents(meld_ort(sk_paths()['datadir'] . '/meldung_stand.json')), true);
+    echo 'NACHHOLEN;WEG=' . $sk_nw . ';OFFEN=' . (isset($sk_no['o'][$sk_ns]) ? 1 : 0) . "\n";
+    exit(0);
+}
 /* 0.9.54 (Entscheidung des Hausherrn 24.11.2026, F1 "Abloesen"): eine Meldung an SignalBot ueber das gemeinsame Modul -
  * der Dienst gibt Anlass, Fahrzeugnummer und Text; Haken, Sperre (60 min je Anlass und Fahrzeug), Bremse und Versand
  * stehen im Modul. Antwort EINE Zeile MELDUNG;REGEL=<r>;LAGE=<l>, Rueckgabe 0 (2 bei einem unbrauchbaren Auftrag). */
@@ -115,6 +134,10 @@ if (is_array($sk_d) && isset($sk_d['meldung']) && is_string($sk_d['meldung'])) {
     if (!array_key_exists($sk_ma, sk_meld_anlaesse()) || trim($sk_d['meldung']) === '' || strlen($sk_d['meldung']) > 2000) {
         echo "MELDUNG;REGEL=AUFRUF;LAGE=-\n";
         exit(2);
+    }
+    if (strpos(meld_seither($sk_ma . '|' . $sk_mn, $sk_seit, sk_paths()['datadir']), 'm') !== false) {
+        echo "MELDUNG;REGEL=SCHON;LAGE=-\n";
+        exit(0);
     }
     $sk_mr = sk_meld_senden(array(array('schluessel' => $sk_ma . '|' . $sk_mn, 'anlass' => $sk_ma, 'text' => $sk_d['meldung'])), sk_config(false));
     $sk_ml = (is_array($sk_mr) && is_array($sk_mr['q']) && isset($sk_mr['q']['lage'])) ? (string) $sk_mr['q']['lage'] : '-';
@@ -161,8 +184,12 @@ if ((string) $sk_ausgabe['mode'] === 'aus') {
     echo "ANSAGE;STAND=-1;ART=aus;KENNUNG=AUS;HTTP=0;ZEICHEN=0\n";
     exit(3);
 }
+if (strpos(meld_seither(($sk_d['anlass'] === 'kabel_vergessen' ? 'kabel' : $sk_d['anlass']) . '|' . $sk_d['nr'], $sk_seit, sk_paths()['datadir']), 'a') !== false) {
+    echo "ANSAGE;STAND=1;ART=gelegt;KENNUNG=SCHON;HTTP=0;ZEICHEN=0\n";
+    exit(0);
+}
 sk_ansage_token_pflegen($sk_kf);
-sk_ansage_legen(array(array('schluessel' => $sk_d['anlass'] . '|' . $sk_d['nr'], 'text' => $sk_text)));
+sk_ansage_legen(array(array('schluessel' => ($sk_d['anlass'] === 'kabel_vergessen' ? 'kabel' : $sk_d['anlass']) . '|' . $sk_d['nr'], 'text' => $sk_text)));
 // 0.9.43: Zeichen wie das Sprachmodul zaehlt (ansage_zeichen(), UTF-8) - bis 0.9.42 Bytes; ein Umlaut zaehlte doppelt.
 echo 'ANSAGE;STAND=1;ART=gelegt;KENNUNG=GELEGT;HTTP=0;ZEICHEN=' . ansage_zeichen((string) $sk_text) . "\n";
 exit(0);

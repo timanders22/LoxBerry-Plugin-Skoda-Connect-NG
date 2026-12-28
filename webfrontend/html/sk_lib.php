@@ -2842,19 +2842,12 @@ function sk_ansage_warte($fn)
 {
     $d = sk_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $f = $d . '/ansage_warte.json';
-    $h = @fopen($f, 'c+');
-    if ($h === false) { return null; }
-    if (!flock($h, LOCK_EX)) { fclose($h); return null; }
+    $h = meld_auf($d . '/ansage_warte.json');
+    if ($h === null) { return null; }
     $alt = json_decode((string) stream_get_contents($h), true);
     list($neu, $erg) = call_user_func($fn, is_array($alt) ? $alt : array());
-    rewind($h);
-    ftruncate($h, 0);
-    fwrite($h, (string) json_encode($neu));
-    fflush($h);
-    flock($h, LOCK_UN);
+    meld_fuellen($h, $neu);
     fclose($h);
-    @chmod($f, 0600);
     return $erg;
 }
 
@@ -2950,11 +2943,11 @@ function sk_ansage_direkt($text, array $e = array(), $tts = null)
  * Der Sender: eigene Sperre, nimmt die Warteliste und spricht nach den Regeln. "aus" und "kein Ziel eingerichtet" hinterlassen keine Zeile;
  * ein gescheitertes Ziel genau eine je Aenderung (ab Werk EIN darf kein Protokoll vollaufen). Text und Token stehen nie im Protokoll.
  */
-function sk_ansage_senden($jetzt = null)
+function sk_ansage_senden($jetzt = null, $noch = 20)
 {
     $d = sk_paths()['datadir'];
     if (!is_dir($d)) { @mkdir($d, 0775, true); }
-    $fh = @fopen($d . '/ansage_senden.lock', 'c');
+    $fh = @fopen(meld_ort($d . '/ansage_senden.lock'), 'c');
     if ($fh === false || !flock($fh, LOCK_EX | LOCK_NB)) { return 'laeuft'; }
     $erg = 'nichts';
     $l = sk_ansage_warte(function ($alt) { return array(array(), $alt); });
@@ -2963,6 +2956,7 @@ function sk_ansage_senden($jetzt = null)
     foreach (is_array($l) ? $l : array() as $e) {
         if (is_array($e) && isset($e['zeit']) && $jetzt - (int) $e['zeit'] <= SK_ANSAGE_HOECHSTALTER) { $frisch[] = $e; }
     }
+    $frisch = meld_ueberholt($frisch);
     if ($frisch) {
         $conf = sk_config();
         sk_ansage_token_pflegen($conf);
@@ -2974,12 +2968,14 @@ function sk_ansage_senden($jetzt = null)
             $lage = $a['r']['stand'] === 1 ? 'gesprochen' : ansage_kurz($a['r']);
             if ($a['r']['stand'] === 1 || (string) @file_get_contents($merk) !== $lage) { sk_log('Ansage: ' . ansage_regel_kurz($a)); }
             @file_put_contents($merk, $lage);
-        } elseif ($a['regel'] !== 'AUS' && $a['regel'] !== 'KEIN_ZIEL') {
+        } elseif (!in_array($a['regel'], array('AUS', 'KEIN_ZIEL', 'KEIN_TEXT'), true)) {     // KEIN_TEXT: alles war nur fuer SignalBot
             sk_log('Ansage entfaellt: ' . ansage_regel_kurz($a));
         }
     }
     flock($fh, LOCK_UN);
     fclose($fh);
+    // was waehrend des Sendens dazukam, traf auf die Sperre
+    if ($noch > 0 && sk_ansage_warte(function ($alt) { return array($alt, count($alt)); })) { sk_ansage_senden($jetzt, $noch - 1); }
     return $erg;
 }
 
@@ -3409,7 +3405,7 @@ function sk_neue_schluessel_0934()
 /** Kontingent und Schluesselablauf, wie Dienst und Schluesseltest sie in data/.../kontingent.json fuehren. */
 function sk_kontingent_lesen()
 {
-    $d = sk_json_lesen(sk_paths()['datadir'] . '/kontingent.json');
+    $d = json_decode(meld_merker_lesen(sk_paths()['datadir'] . '/kontingent.json'), true);
     return is_array($d) ? $d : array();
 }
 
@@ -4178,8 +4174,8 @@ if (!function_exists('sk_meld_block')) {
  *
  * Auftrag des Hausherrn 23.11.2026, Entscheidungen 23./24.11.2026: dieselben Anlaesse wie die Ansage, eigener Haken je
  * Anlass, ab Werk aus; Sperre, Bremse und Versand im Modul. Die Erkennung laeuft auch ohne Ausgabeart, wenn eine Meldung
- * eingeschaltet ist (sk_meld_aktiv()), und legt einen Anlass hin, wenn Ansage ODER Meldung ihn will
- * (sk_meld_will()); der Sender trennt die Wege wieder (sk_meld_nur_ansage()).
+ * eingeschaltet ist, und legt einen Anlass hin, wenn Ansage ODER Meldung ihn will;
+ * der Sender trennt die Wege wieder.
  */
 
 /** Die meldbaren Anlaesse: Name => Beschriftung (dieselben wie die Ansage). */
@@ -4209,44 +4205,23 @@ function sk_meld_block($cfg = null)
     return $b;
 }
 
-/** Die Beanstandungen eines gespeicherten Blocks (leer = gueltig). */
-function sk_meld_bean($cfg = null)
-{
-    if ($cfg === null) { $cfg = sk_config(); }
-    list(, $f) = meld_block(sk_meld_aus_cfg($cfg), sk_meld_anlaesse(), sk_meld_haken_vorgabe());
-    return $f;
-}
-
-/** Ist irgendein Anlass zur Meldung eingeschaltet? Dann laeuft die Erkennung auch ohne Ausgabeart. */
-function sk_meld_aktiv($cfg = null)
-{
-    return meld_irgendein_an(sk_meld_block($cfg));
-}
-
-/** Will die Ansage ODER die Meldung diesen Anlass? */
-function sk_meld_will($a, $cfg = null)
-{
-    if ($cfg === null) { $cfg = sk_config(); }
-    return sk_ansage_anlass_sprache($a, $cfg) || meld_anlass_an(sk_meld_block($cfg), (string) $a);
-}
-
 /** Der Kontext des Moduls: Datenordner (data/plugins/<ordner>, daraus der Absender) und Texte - wie bei der Ansage. */
 function sk_meld_k()
 {
     return sk_ansage_k();
 }
 
-/** Fuer die Ansage nur Eintraege, deren Ansage-Haken gesetzt ist; ein Eintrag ohne bekannten Anlass bleibt wie bisher. */
-function sk_meld_nur_ansage(array $l, $cfg = null)
+/** Fiel eine Stoerung in die Sperre und haelt sie an: die Wege, auf denen sie jetzt noch einmal zu legen ist (meld_nachholen()). */
+function sk_meld_nachholen($s, $stand, $jetzt)
 {
-    if ($cfg === null) { $cfg = sk_config(); }
-    $anl = sk_meld_anlaesse();
-    $aus = array();
-    foreach ($l as $e) {
-        if (is_array($e) && array_key_exists(meld_anlass_von($e), $anl) && !sk_ansage_anlass_sprache(meld_anlass_von($e), $cfg)) { continue; }
-        $aus[] = $e;
-    }
-    return $aus;
+    if (!function_exists('meld_nachholen')) { return ''; }
+    $d = sk_paths()['datadir'];
+    return meld_nachholen($s, $stand, $jetzt, $d, function () use ($d, $s) {
+        $c = sk_config();
+        $a = strtok($s, '|');
+        return array('block' => sk_meld_block($c), 'm' => sk_meld_block($c)['sperre_min'], 'a' => sk_ansage_regeln($c)['sperre_min'], 'ordner' => $d,
+            'ansage' => !empty($c['ansage_' . ($a === 'kabel' ? 'kabel_vergessen' : $a)]) && ansage_hoerbar(sk_tts_von($c), sk_ansage_regeln($c), sk_ansage_k()));
+    });
 }
 
 /** Die Eintraege an SignalBot melden. Protokoll: eine Zeile, wenn gesendet oder gescheitert (nie der Text). */
@@ -4270,19 +4245,4 @@ function sk_meld_test()
     return $r;
 }
 
-/** Der Block im Einstellungsformular (unter den Ansage-Regeln, im selben Formular), mit Lage und Knopf. */
-function sk_meld_form_html($cfg = null)
-{
-    if ($cfg === null) { $cfg = sk_config(); }
-    $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); };
-    $k = sk_meld_k();
-    $o = array();
-    $o[] = '<h3>' . $e(meld_t('TITEL', $k)) . '</h3>';
-    $o[] = meld_formular_html(sk_meld_block($cfg), sk_meld_anlaesse(), array(), $k);
-    list(, $lage) = meld_pruefzeile(sk_meld_block($cfg), sk_meld_bean($cfg), $k);
-    $o[] = '<div class="sm-hilfe">' . $e(meld_t('F_TEST', $k) . ' ' . $lage) . '</div>';
-    $o[] = '<div class="sm-knopfreihe"><button data-role="none" class="sm-btn sm-b-aktion" type="submit" name="meld_test" value="1">'
-         . $e(meld_t('K_TEST', $k)) . '</button></div>';
-    return implode("\n", $o) . "\n";
-}
 }

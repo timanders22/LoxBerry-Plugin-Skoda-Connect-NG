@@ -538,7 +538,10 @@ anhalten() {
 
 case "$1" in
     start)   starten ;;
-    stop)    anhalten ;;
+    stop)
+        anhalten; rc=$?
+        [ "$rc" != 0 ] || [ -n "${UPGD_LAEUFT:-}" ] || [ ! -d "$PDATA" ] || touch "$PDATA/ansage_halt" 2>/dev/null     # die Lage der Meldungen faellt still zurueck
+        exit "$rc" ;;
     restart)
         if upgrade_laeuft; then
             echo "Eine Aktualisierung dieses Plugins laeuft - der Dienst wurde nicht angefasst. Lief er vorher und wurde er seitdem nicht angehalten, startet ihn die Installation am Ende selbst; sonst danach erneut starten."

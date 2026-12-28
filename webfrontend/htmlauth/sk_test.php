@@ -105,6 +105,9 @@ function sk_pruefungen($netz = true)
                      : sk_t($vorschlag !== '' ? 'TEST.A_VINS_VORSCHLAG' : 'TEST.A_VINS_FEHLT'));
     $kont = sk_kontingent_lesen();
     $kz = array();
+    if (isset($kont['sperre_bis']) && is_int($kont['sperre_bis']) && $kont['sperre_bis'] > time()) {
+        $kz[] = sprintf(sk_t('TEST.A_KONTINGENT_UNKLAR'), sk_e(date('H:i:s', $kont['sperre_bis'])));
+    }
     if (isset($kont['fahrzeuge']) && is_array($kont['fahrzeuge'])) {
         foreach ($kont['fahrzeuge'] as $vin => $k) {
             if (!is_array($k) || !isset($k['anfragen']) || !is_array($k['anfragen'])) {

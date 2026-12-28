@@ -6,7 +6,7 @@ und Fenster, Klimatisierung und Standort. Auf Wunsch lassen sich
 Klimatisierung, Ladevorgang, Ladegrenze, Standlüftung und Standheizung
 schalten.
 
-> **Fassung 0.9.62 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
+> **Fassung 0.9.63 — ungeprüft.** Das Plugin wurde ohne Skoda-Schlüssel und ohne
 > Fahrzeug gebaut. Aufbau, Oberfläche, Endpunkt, Absicherung und Sprachdateien
 > sind geprüft, die Anbindung gegen eine Nachbildung der MySkoda Public API;
 > ob Skoda den Schlüssel so annimmt, welche Teile ein Fahrzeug liefert und ob
@@ -16,6 +16,21 @@ schalten.
 > und deshalb sind schreibende Befehle ab Werk gesperrt. Die
 > Selbstaktualisierung zeigt auf dieses Repository; bei gleicher Fassung wird
 > niemandem ein Update angeboten.
+
+## Neu in 0.9.63
+
+- **Keine Störungsmeldung ohne Zugangsdaten:** Werden der API-Schlüssel oder die Fahrzeugnummer (VIN) gelöscht, meldete das Plugin nach drei Abruftakten „seit drei Abrufen keine Daten mehr“. Jetzt gilt es dann als nicht eingerichtet und meldet nichts, so wie es auch der Healthcheck sagt. Einen abgewiesenen oder abgelaufenen Schlüssel meldet es weiterhin.
+- **„Steht offen oder unverriegelt“ und „Licht an“ nur einmal:** Fehlte in einer Antwort von Skoda der Zustand von Türen, Fenstern, Verriegelung oder Licht, galt das Fahrzeug kurz als geschlossen, und dieselbe Meldung konnte noch einmal kommen. Jetzt bleibt der zuletzt bekannte Zustand stehen. Fehlt nur die Angabe zu dem, was offen war, in drei Antworten hintereinander, gilt sie als unbekannt, damit die nächste Meldung nicht ausbleibt.
+- **Keine Meldung für ein Fahrzeug, das schon offen stand:** Nannte Skoda nach dem Start des Dienstes die Verriegelung erst in der zweiten Antwort, wurde ein längst unverriegeltes Fahrzeug als neu offen gemeldet. Das geschieht nicht mehr.
+- **Keine Meldung während der Fahrt:** Fehlte unterwegs die Angabe, ob das Fahrzeug fährt, galt es als geparkt, und „steht offen oder unverriegelt“ oder „Licht an“ konnte während der Fahrt kommen. Jetzt gilt die letzte Angabe bis zu 30 Minuten weiter.
+- **Ansagen:** Liegt dieselbe Ansage mehrfach in der Warteliste, wird nur die letzte gesprochen. Was während einer laufenden Ansage dazukommt, folgt gleich danach und bleibt nicht liegen.
+- **Ansagen und SignalBot:** Tritt dieselbe Störung nach einer Entwarnung bald wieder ein und hält an, kommt die zweite Meldung, sobald die eingestellte Sperre („Dieselbe Meldung frühestens wieder nach“) vorbei ist; bisher blieb sie aus. Wird eine Meldung eingeschaltet, während die Störung schon besteht, kommt sie nach der üblichen Wartezeit einmal; bisher blieb sie aus. Wer die Ansage ausschaltet, während eine Meldung noch auf das Ende der Sperre wartet, bekommt sie über SignalBot, sofern das eingeschaltet ist.
+- **„Kabel vergessen“ nach dem Wiedereinschalten:** War die Warnung einige Zeit abgeschaltet und das Auto inzwischen unterwegs, blieb nach dem Einschalten die erste Warnung aus. Jetzt beginnt die Standzeit mit dem Einschalten neu.
+- **„Kabel vergessen“ bei voller oder schreibgeschützter Speicherkarte:** Auch dann kommt die Warnung nur einmal und nicht jede Stunde.
+- **Ein Neustart verschluckt keine Meldung mehr und wiederholt keine:** Startete der Dienst während einer Störung neu, etwa nach einem Update oder einem Stromausfall, blieb eine Meldung aus, die noch bevorstand oder auf das Ende der Sperre wartete. Jetzt kommt sie, und was schon gemeldet war, kommt nicht noch einmal. Das gilt für ausbleibende Daten, offene oder unverriegelte Fahrzeuge, eingeschaltetes Licht und das Ende einer Ladung. Wer den Dienst selbst anhält, setzt die Meldungen zurück.
+- **Meldungen an SignalBot, wenn der MQTT-Broker gerade nicht erreichbar ist:** Bisher ging eine solche Meldung verloren. Jetzt kommt sie nach, sobald der Broker wieder da ist und die Störung noch besteht. Das gilt auch für „Kabel vergessen“. Ist der LoxBerry so ausgelastet, dass eine Ansage oder Meldung nicht rechtzeitig fertig wird, holt das Plugin sie ebenfalls nach.
+- **Kontingent bei beschädigter Merkdatei:** Ist die Datei, in der das Plugin die Anfragen an Skoda zählt, leer oder nicht lesbar, fragt es eine Stunde lang nicht nach. Bisher begann die Zählung dann von vorn, und das Kontingent konnte überschritten werden.
+- **Healthcheck bei voller oder gesperrter Speicherkarte:** Lassen sich Daten- oder Konfigurationsordner des Plugins nicht beschreiben, nennt der Healthcheck das jetzt als Warnung.
 
 ## Neu in 0.9.62
 
